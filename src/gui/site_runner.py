@@ -21,6 +21,7 @@ from src.scheduler.task_scheduler import (
     format_interval_label,
     resolve_interval_seconds,
 )
+from src.utils.retry import is_network_outage_error
 from src.utils.site_logging import attach_site_file_logger, detach_site_handlers
 
 
@@ -868,10 +869,15 @@ class SiteRunner:
         books_ok = 0
         books_n = 0
         market_fetch_ok = True
+        network_skip = False
         try:
             orders = order_fetcher.fetch_orders()
         except Exception as e:
-            self._logger().error("拉单失败: %s", e, exc_info=True)
+            network_skip = is_network_outage_error(e)
+            if network_skip:
+                self._logger().warning("拉单网络失败（DNS/断网/HTTP 0），本轮跳过: %s", e)
+            else:
+                self._logger().error("拉单失败: %s", e, exc_info=True)
             market_fetch_ok = False
             orders = []
 
@@ -900,7 +906,7 @@ class SiteRunner:
             success_count += books_ok
             if not market_fetch_ok and not books_n and not summaries:
                 self._run_yahoo_bargain_submit(bargain)
-                return False
+                return True if network_skip else False
             if not market_n and not books_n and not summaries:
                 self._logger().info("没有符合条件的订单")
                 self._run_yahoo_bargain_submit(bargain)
@@ -920,7 +926,7 @@ class SiteRunner:
             if summaries:
                 self._flush_success_log(summaries)
             self._run_yahoo_bargain_submit(bargain)
-            return False
+            return True if network_skip else False
         if not market_n:
             if summaries:
                 self._flush_success_log(summaries)

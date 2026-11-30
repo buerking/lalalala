@@ -751,7 +751,37 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             ident["item_id"] = url_id
         if expected_id and ident["item_id"] == expected_id:
             ident["matched"] = True
+        # 标签页还是站点壳 / Chrome 打不开：URL 对上也算未就绪，不能当商品标题
+        if self._is_generic_listing_title(ident.get("title") or ""):
+            ident["title"] = ""
+            ident["matched"] = False
         return ident
+
+    def _yahoo_chrome_unreachable(self, driver) -> bool:
+        try:
+            title = driver.title or ""
+        except Exception:
+            title = ""
+        blob = title
+        try:
+            blob += " " + ((driver.page_source or "")[:2500])
+        except Exception:
+            pass
+        keys = (
+            "このサイトにアクセスできません",
+            "This site can’t be reached",
+            "This site can't be reached",
+            "ERR_CONNECTION",
+            "ERR_NAME_NOT_RESOLVED",
+            "ERR_INTERNET_DISCONNECTED",
+            "ERR_CONNECTION_TIMED_OUT",
+            "ERR_CONNECTION_RESET",
+            "ERR_ADDRESS_UNREACHABLE",
+            "网页无法访问",
+            "无法访问此网站",
+            "页面无法访问",
+        )
+        return any(k in blob for k in keys)
 
     def _yahoo_current_item_id(self, driver) -> str:
         try:
@@ -823,6 +853,17 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         deadline = time.time() + max(1, int(wait_sec))
         wrong_url_hits = 0
         while time.time() < deadline:
+            if self._yahoo_chrome_unreachable(driver):
+                try:
+                    err_title = (driver.title or "").strip()[:80]
+                except Exception:
+                    err_title = ""
+                self.logger.warning(
+                    "雅虎闲置：商品页打不开（Chrome 错误页）item=%s title=%s",
+                    item_id,
+                    err_title,
+                )
+                return False
             try:
                 if self._read_yahoo_item_identity(driver, item_id).get("matched"):
                     return True
@@ -983,9 +1024,42 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
 
     @staticmethod
     def _is_generic_listing_title(title: str) -> bool:
-        """结算/完成页 document.title 常是『購入手続き』，不能当商品名。"""
-        core = YahooFleaMarketOrderProcessor._listing_title_core(title)
+        """站点壳 / Chrome 错误页 / 结算页标题，还不是商品名。"""
+        raw = " ".join((title or "").split())
+        if not raw:
+            return True
+        unready = (
+            "このサイトにアクセスできません",
+            "This site can’t be reached",
+            "This site can't be reached",
+            "ERR_CONNECTION",
+            "ERR_NAME_NOT_RESOLVED",
+            "ERR_INTERNET_DISCONNECTED",
+            "ERR_CONNECTION_TIMED_OUT",
+            "ERR_CONNECTION_RESET",
+            "ERR_ADDRESS_UNREACHABLE",
+            "网页无法访问",
+            "无法访问此网站",
+            "页面无法访问",
+            "ページは動作していません",
+            "about:blank",
+        )
+        low = raw.lower()
+        if any(u.lower() in low for u in unready):
+            return True
+        core = YahooFleaMarketOrderProcessor._listing_title_core(raw)
         if not core:
+            return True
+        compact = re.sub(r"\s+", "", core)
+        if compact in (
+            "Yahoo!フリマ",
+            "Yahooフリマ",
+            "PayPayフリマ",
+            "Yahoo!フリマ（旧PayPayフリマ）",
+            "Yahoo!フリマ(旧PayPayフリマ)",
+        ):
+            return True
+        if re.fullmatch(r"Yahoo!?[!！]?フリマ(（旧PayPayフリマ）|\(旧PayPayフリマ\))?", compact):
             return True
         generic = ("購入手続き", "購入が完了", "購入内容", "お支払い")
         return any(g in core for g in generic) and len(core) < 40
@@ -1236,11 +1310,24 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         )
         ok, err = self._open_yahoo_item_page(driver, product_url, item_id, wait_sec)
         if not ok:
-            return None, err
+            return None, err or "打开商品页失败"
+        try:
+            tab = (driver.title or "").strip()
+        except Exception:
+            tab = ""
+        if self._yahoo_chrome_unreachable(driver) or self._is_generic_listing_title(tab):
+            return None, "商品页打不开或标题未就绪 tab=%s" % (tab[:80] or "empty")
         state = self.read_bargain_page_state(driver, expected_item_id=item_id)
         got_id = str(state.get("page_item_id") or "")
         if item_id and got_id and got_id != item_id:
             return None, "商品页未切到目标商品 item=%s 当前=%s" % (item_id, got_id)
+        page_title = str(state.get("title") or "").strip()
+        if not page_title or self._is_generic_listing_title(page_title):
+            try:
+                tab = (driver.title or "").strip()[:80]
+            except Exception:
+                tab = ""
+            return None, "商品页标题尚未加载 tab=%s" % (tab or page_title or "empty")
         self.logger.info(
             "雅虎闲置议价：商品页状态 item=%s accepted=%s exclusive=%s listed=%s "
             "deal=%s buy=%s sold=%s title=%s",

@@ -14,6 +14,25 @@ logger = logging.getLogger(__name__)
 API_CALLBACK_RETRY_WAITS: Tuple[float, ...] = (0.0, 60.0, 300.0)
 
 
+def is_network_outage_error(exc: Any = None, error_message: str = "") -> bool:
+    """本机 DNS / 断网 / curl 未连上（HTTP 0），下一轮再试即可，不算业务失败。"""
+    msg = "%s %s" % (exc or "", error_message or "")
+    blob = msg.lower()
+    keys = (
+        "http 0",
+        "getaddrinfo",
+        "nameresolutionerror",
+        "failed to resolve",
+        "errno 11001",
+        "[errno 11001]",
+        "11001] getaddrinfo",
+        "temporary failure in name resolution",
+        "failed to establish a new connection",
+        "name or service not known",
+    )
+    return any(k in blob for k in keys)
+
+
 def is_transient_http_error(code: Optional[int] = None, error_message: str = "") -> bool:
     """判断是否为可重试的网络/瞬时失败（HTTP 0、5xx、超时等）。业务 Success=false 不在此列。"""
     if code is not None:

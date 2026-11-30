@@ -8,7 +8,7 @@ import os
 import threading
 from datetime import datetime
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, List, Optional, Tuple
 
 ACTIVE_STATUSES = ("pending_submit", "watching")
 TERMINAL_STATUSES = ("ok", "lost", "time_out")
@@ -116,3 +116,41 @@ class YahooBargainStore:
             if updated is not None:
                 self._save(data)
             return updated
+
+    def reopen_watching(
+        self, order_id: str, note: str = ""
+    ) -> Tuple[Optional[Dict[str, Any]], str]:
+        """
+        把误标 lost/time_out 的单改回 watching。
+        不改 Mark/Secret/快照/议价提交时间。
+        返回 (记录, 说明)。
+        """
+        oid = str(order_id or "").strip()
+        if not oid:
+            return None, "缺少 order_id"
+        with self._lock:
+            data = self.load()
+            found = None
+            for rec in data.get("orders") or []:
+                if isinstance(rec, dict) and str(rec.get("order_id") or "") == oid:
+                    found = rec
+                    break
+            if found is None:
+                return None, "文件中没有该订单"
+            prev = str(found.get("status") or "")
+            if prev in ACTIVE_STATUSES:
+                return found, "已是 %s，无需恢复" % prev
+            if prev == "ok":
+                return found, "已是成交 ok，不能改回盯价"
+            if prev not in ("lost", "time_out"):
+                return found, "当前状态=%s，未改" % (prev or "empty")
+            found["status"] = "watching"
+            found.pop("consumed_at", None)
+            found["restored_at"] = _now_iso()
+            found["restored_from"] = prev
+            found["note"] = (
+                note
+                or "人工恢复盯价（页面未打开完整被误判标题不一致）"
+            )
+            self._save(data)
+            return found, "已从 %s 恢复为 watching" % prev

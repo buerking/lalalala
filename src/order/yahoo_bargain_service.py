@@ -340,8 +340,41 @@ class YahooBargainService(LoggerMixin):
         except Exception as e:
             self.logger.warning("雅虎闲置议价：飞书失败: %s", e)
 
+    @staticmethod
+    def _messages_look_like_unready_title(note: str, messages: List[str]) -> bool:
+        """Chrome 错误页 / 站点壳标题不能当「卖家改了商品」。"""
+        blob = " ".join([str(note or "")] + [str(m) for m in (messages or [])])
+        if "标题不一致" not in blob and "卖家可能改了商品" not in blob:
+            return False
+        titles: List[str] = []
+        for m in messages or []:
+            text = str(m)
+            if "页面标题:" in text:
+                titles.append(text.split("页面标题:", 1)[-1].strip())
+            elif "页面标题：" in text:
+                titles.append(text.split("页面标题：", 1)[-1].strip())
+        titles.append(blob)
+        for t in titles:
+            if YahooFleaMarketOrderProcessor._is_generic_listing_title(t):
+                return True
+        keys = (
+            "このサイトにアクセスできません",
+            "Yahoo!フリマ（旧PayPayフリマ）",
+            "无法访问此网站",
+            "This site can't be reached",
+            "This site can’t be reached",
+        )
+        return any(k in blob for k in keys)
+
     def _consume(self, rec: Dict[str, Any], status: str, note: str, messages: List[str]) -> None:
         oid = str(rec.get("order_id") or "")
+        if status == "lost" and self._messages_look_like_unready_title(note, messages):
+            self.logger.warning(
+                "雅虎闲置议价：页面未打开完整，不按标题不一致结束盯价 order=%s note=%s",
+                oid,
+                note,
+            )
+            return
         self.store.consume(oid, status, note=note)
         self.logger.info("雅虎闲置议价：已消费 order=%s status=%s %s", oid, status, note)
         if status in ("time_out", "lost") and messages:
@@ -531,6 +564,17 @@ class YahooBargainService(LoggerMixin):
             return
 
         page_title = _norm_text(state.get("title"))
+        if not page_title or YahooFleaMarketOrderProcessor._is_generic_listing_title(
+            page_title
+        ):
+            self.logger.warning(
+                "雅虎闲置议价：页面标题尚未加载（站点壳/错误页），本轮跳过 "
+                "order=%s item=%s title=%s",
+                oid,
+                item_id,
+                page_title or "empty",
+            )
+            return
         if page_title:
             snap = dict(rec.get("item_snapshot") or {})
             if not snap.get("title"):
@@ -544,9 +588,12 @@ class YahooBargainService(LoggerMixin):
                 if (
                     saved_title
                     and page_title
+                    and not YahooFleaMarketOrderProcessor._is_generic_listing_title(
+                        saved_title
+                    )
                     and not titles_equivalent(saved_title, page_title)
                     and not state.get("accepted")
-                    and (state.get("page_matched") or got_id == item_id)
+                    and bool(state.get("page_matched"))
                 ):
                     listed = state.get("deal_price")
                     self.logger.warning(
@@ -883,7 +930,14 @@ class YahooBargainService(LoggerMixin):
         try:
             orders = self.fetcher.fetch_bargain_orders()
         except Exception as e:
-            self.logger.error("雅虎闲置议价：拉单失败: %s", e, exc_info=True)
+            from src.utils.retry import is_network_outage_error
+
+            if is_network_outage_error(e):
+                self.logger.warning(
+                    "雅虎闲置议价：拉单网络失败（DNS/断网/HTTP 0），本轮跳过: %s", e
+                )
+            else:
+                self.logger.error("雅虎闲置议价：拉单失败: %s", e, exc_info=True)
             return
         self.logger.info("雅虎闲置议价：接口返回 %s 单", len(orders))
 
