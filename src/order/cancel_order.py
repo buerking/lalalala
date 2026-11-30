@@ -13,10 +13,18 @@ from src.utils.retry import call_api_with_retries, is_transient_http_error
 
 DEFAULT_CANCEL_REASON = "整单商品均已售出"
 LIMIT_CANCEL_REASON = "限购商品已达上限"
+STOCK_QTY_CANCEL_REASON = "店铺库存/件数不足无法按订单数量购买"
 BARGAIN_TIMEOUT_CANCEL_REASON = "议价超时未成交"
 SELLER_RESTRICT_CANCEL_REASON = "卖家限制购买用户"
 SELLER_RESTRICT_USER_LOG = "当前卖家拒绝与疯趣日淘JPGOODBUY交易，已为您删单退款。"
-LIMIT_CANCEL_USER_LOG = "当前商品超出卖家限购数量，无法继续购买，已为您删单退款。"
+LIMIT_CANCEL_USER_LOG = (
+    "当前商品超出卖家限购或店铺可买件数，无法按原数量购买，已为您删单退款。"
+    "建议按实际可买数量下单，可尝试分多笔下单。"
+)
+LIMIT_CANCEL_TICKET = (
+    "已退款。该商品当前无法按订单数量购买（店铺库存或限购件数不足）。"
+    "建议按实际可买数量下单，可尝试分多笔下单。"
+)
 
 
 def _post_with_curl(url: str, body: Dict[str, str], timeout: int = 30) -> Tuple[int, str]:
@@ -169,6 +177,10 @@ def looks_like_purchase_limit(text: str) -> bool:
     keys = (
         "限购商品已达上限",
         "购物车限购",
+        "购物车数量上限",
+        "属库存/店铺限购",
+        "二次加购不叠加",
+        "商品已在购物车但数量不足",
         "enablePurchase=false",
         "購入可能",
         "注文個数",
@@ -190,10 +202,13 @@ def auto_cancel_and_notify(
     ticket_creator: Any = None,
     human_reason: str = "",
     user_log: Optional[str] = None,
+    ticket_on_success: bool = False,
 ) -> bool:
     """
     调用 cancelOrderSimple。
-    成功：写用户可见订单日志（若提供）+ 只发记录群。失败：工单 + 人工飞书。
+    成功：写用户可见订单日志（若提供）+ 记录群；
+    ticket_on_success 时再给用户开说明工单（告知已退款，不是程序故障）。
+    失败：工单 + 人工飞书。
     """
     order_id = str((order or {}).get("order_id") or "未知")
     user_id = (order or {}).get("user_id")
@@ -237,6 +252,12 @@ def auto_cancel_and_notify(
         record_msgs = list(msgs) + ["已调用 cancelOrderSimple 自动删单退款"]
         if log_text:
             record_msgs.append(log_text)
+        if ticket_on_success and ticket_creator is not None:
+            try:
+                ticket_creator.create_ticket(order_id, record_msgs, user_id=user_id)
+            except Exception as e:
+                if logger:
+                    logger.error("删单成功但创建说明工单失败: %s", e)
         try:
             feishu_notifier.notify_order_issue(
                 order_id,

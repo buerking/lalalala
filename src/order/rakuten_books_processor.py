@@ -31,6 +31,7 @@ from src.order.add_no_callback import format_add_no_feishu_extra, send_add_no_ca
 from src.order.added_cart_callback import send_added_cart_callback
 from src.order.cancel_order import (
     LIMIT_CANCEL_REASON,
+    LIMIT_CANCEL_TICKET,
     LIMIT_CANCEL_USER_LOG,
     auto_cancel_and_notify,
     looks_like_purchase_limit,
@@ -43,6 +44,7 @@ from src.payment.confirm_page_verifier import (
     is_cart_goods_mismatch_error,
 )
 from src.auth.rakuten_session import RakutenLoginError, RakutenSessionGuard
+from src.utils.browser_errors import format_browser_error
 from src.utils.logger import LoggerMixin
 
 _RB_ID_RE = re.compile(r"/rb/(?P<id>\d+)", re.IGNORECASE)
@@ -873,6 +875,140 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                 continue
         return None
 
+    def _pdp_units_css(self) -> str:
+        """配置里的旧 select#units 不能挤掉现用的 input#units。"""
+        extra = str(self.rb_cfg.get("units_select_css") or "").strip()
+        parts: List[str] = []
+        seen = set()
+        for chunk in (
+            extra,
+            _PDP_UNITS_CSS,
+            "input[name='units']",
+            "input[id*='units']",
+            "input[type='number'][id*='unit']",
+        ):
+            for sel in str(chunk).split(","):
+                sel = sel.strip()
+                if sel and sel not in seen:
+                    seen.add(sel)
+                    parts.append(sel)
+        return ", ".join(parts)
+
+    def _find_pdp_units_el(self, driver, timeout: float = 20.0):
+        """找可见数量框；隐藏的旧 select#units 不算命中。"""
+        css = self._pdp_units_css()
+        deadline = time.time() + max(2.0, float(timeout))
+        seen_dump: List[str] = []
+        while time.time() < deadline:
+            seen_dump = []
+            try:
+                els = driver.find_elements(By.CSS_SELECTOR, css)
+            except Exception:
+                els = []
+            visible = None
+            for el in els:
+                try:
+                    tag = (el.tag_name or "").strip().lower()
+                    eid = (el.get_attribute("id") or "").strip()
+                    vis = False
+                    try:
+                        vis = bool(el.is_displayed())
+                    except Exception:
+                        vis = False
+                    seen_dump.append("%s#%s vis=%s" % (tag, eid, vis))
+                    if vis and visible is None:
+                        visible = el
+                except Exception:
+                    continue
+            if visible is not None:
+                return visible, seen_dump
+            time.sleep(0.4)
+        return None, seen_dump
+
+    def _dump_pdp_qty_inputs(self, driver) -> str:
+        try:
+            raw = driver.execute_script(
+                """
+                var out = [];
+                var nodes = document.querySelectorAll('input, select');
+                for (var i = 0; i < nodes.length && out.length < 16; i++) {
+                  var el = nodes[i];
+                  var id = el.id || '';
+                  var name = el.name || '';
+                  var typ = (el.getAttribute('type') || el.tagName || '').toLowerCase();
+                  var hay = (id + ' ' + name + ' ' + typ).toLowerCase();
+                  if (hay.indexOf('unit') < 0 && hay.indexOf('qty') < 0
+                      && typ !== 'number' && typ !== 'tel' && el.tagName !== 'SELECT')
+                    continue;
+                  out.push({
+                    tag: el.tagName, id: id, name: name, type: typ,
+                    vis: !!(el.getClientRects && el.getClientRects().length),
+                    value: String(el.value || '').slice(0, 24)
+                  });
+                }
+                var title = '';
+                try { title = document.title || ''; } catch (e) {}
+                var h1 = '';
+                try {
+                  var h = document.querySelector('h1');
+                  h1 = h ? (h.innerText || '').replace(/\\s+/g, ' ').slice(0, 80) : '';
+                } catch (e2) {}
+                return {url: location.href, title: title, h1: h1, inputs: out};
+                """
+            )
+        except Exception as e:
+            return "dump_err=%s" % e
+        return str(raw)[:900]
+
+    def _books_checkout_fail_hint(self, driver) -> str:
+        bits: List[str] = []
+        try:
+            bits.append("url=%s" % (driver.current_url or ""))
+        except Exception:
+            bits.append("url=?")
+        try:
+            title = (driver.title or "").strip()
+            if title:
+                bits.append("title=%s" % title[:80])
+        except Exception:
+            pass
+        try:
+            bits.append("confirm=%s" % self._is_books_confirm_page(driver))
+        except Exception:
+            pass
+        try:
+            bits.append("cart=%s" % self._is_books_cart_page(driver))
+        except Exception:
+            pass
+        labels: List[str] = []
+        try:
+            for el in driver.find_elements(
+                By.CSS_SELECTOR, "button, input[type='submit'], a.btn"
+            ):
+                try:
+                    if not el.is_displayed():
+                        continue
+                    t = " ".join(
+                        (
+                            (el.text or "")
+                            + " "
+                            + (el.get_attribute("value") or "")
+                            + " "
+                            + (el.get_attribute("name") or "")
+                        ).split()
+                    )
+                    if t:
+                        labels.append(t[:40])
+                    if len(labels) >= 8:
+                        break
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if labels:
+            bits.append("buttons=%s" % labels)
+        return " ".join(bits)
+
     def _add_product_to_cart(self, driver, product_url: str, quantity: int) -> None:
         target = self._books_pdp_url(product_url)
         if is_kobo_ebook_url(product_url) or is_kobo_ebook_url(target):
@@ -882,19 +1018,20 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             )
         self._navigate(driver, target)
         time.sleep(float(self.rb_cfg.get("wait_after_pdp_load_seconds", 2)))
-        units_css = (
-            self.rb_cfg.get("units_select_css") or _PDP_UNITS_CSS
-        ).strip() or _PDP_UNITS_CSS
         add_btn_css = (
             self.rb_cfg.get("add_to_cart_button_css") or "button.new_addToCart"
         ).strip()
         qty = max(1, int(quantity or 1))
-        try:
-            sel_el = WebDriverWait(driver, 20).until(
-                EC.presence_of_element_located((By.CSS_SELECTOR, units_css))
-            )
-        except TimeoutException:
+        sel_el, found_dump = self._find_pdp_units_el(driver, 20)
+        if sel_el is None:
             btn = self._find_pdp_add_button(driver, add_btn_css)
+            extra = self._dump_pdp_qty_inputs(driver)
+            self.logger.warning(
+                "乐天书店：数量框超时 css命中=%s dump=%s url=%s",
+                found_dump,
+                extra,
+                target,
+            )
             if btn is not None and qty == 1:
                 self.logger.warning(
                     "乐天书店：未找到数量框，数量=1 直接点加购 %s", target
@@ -904,8 +1041,9 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                 time.sleep(float(self.rb_cfg.get("wait_after_add_cart_seconds", 3)))
                 return
             raise RuntimeError(
-                "详情页未找到数量框（现为 input#units 数字框，旧 select#units 已失效） url=%s"
-                % (target or product_url)
+                "详情页未找到数量框（现为 input#units 数字框，旧 select#units 已失效）"
+                " url=%s found=%s dump=%s"
+                % (target or product_url, found_dump, extra)
             )
         options = self._select_option_values(driver, sel_el)
         person_limit = self._parse_person_qty_limit(driver)
@@ -1081,16 +1219,18 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         return msg
 
     def _handle_purchase_limit_cancel(self, order: Dict[str, Any], messages: List[str]) -> None:
+        msgs = [LIMIT_CANCEL_TICKET] + [str(m) for m in (messages or []) if str(m).strip()]
         auto_cancel_and_notify(
             order,
             self.config,
-            messages,
+            msgs,
             reason=LIMIT_CANCEL_REASON,
             feishu_notifier=self.feishu_notifier,
             logger=self.logger,
             ticket_creator=self.ticket_creator,
             human_reason="乐天书店限购自动删单失败，请人工处理。",
             user_log=LIMIT_CANCEL_USER_LOG,
+            ticket_on_success=True,
         )
 
     def _click_books_commit_order(self, driver, commit_sel: str = "") -> None:
@@ -1648,13 +1788,32 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                 )
                 return
 
+            try:
+                nxt_label = " ".join(
+                    (
+                        (next_btn.text or "")
+                        + " "
+                        + (next_btn.get_attribute("value") or "")
+                        + " "
+                        + (next_btn.get_attribute("name") or "")
+                    ).split()
+                )[:60]
+            except Exception:
+                nxt_label = "?"
             self.logger.info(
-                "乐天书店：检测到结算中间页，点击下一步（第 %s 次）", round_idx + 1
+                "乐天书店：检测到结算中间页，点击下一步（第 %s 次）btn=%s URL=%s",
+                round_idx + 1,
+                nxt_label,
+                getattr(driver, "current_url", "") or "",
             )
             self._random_pre_click_wait("书店结算次へ")
             try:
                 driver.execute_script("arguments[0].click();", next_btn)
-            except Exception:
+            except Exception as click_err:
+                self.logger.warning(
+                    "乐天书店：中间页 JS 点击失败，改 native click: %s",
+                    format_browser_error(click_err),
+                )
                 next_btn.click()
             time.sleep(float(self.rb_cfg.get("wait_after_checkout_seconds", 4)))
             # 中间页跳转后可能被踢到统一登录 / session/upgrade
@@ -2174,13 +2333,19 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         try:
             self._click_books_go_checkout(driver)
         except Exception as e:
-            return False, self._make_summary(order, failure_reason="进入结算失败: %s" % e)
+            hint = self._books_checkout_fail_hint(driver)
+            return False, self._make_summary(
+                order,
+                failure_reason="进入结算失败: %s %s"
+                % (format_browser_error(e), hint),
+            )
 
         # 偶发停在「支払いと配送」等中间页，需点「次へ」才到注文確認
         try:
             self._pass_books_checkout_intermediates(driver)
         except Exception as e:
-            msg = "进入注文確認失败: %s" % e
+            hint = self._books_checkout_fail_hint(driver)
+            msg = "进入注文確認失败: %s %s" % (format_browser_error(e), hint)
             self.logger.error("乐天书店：%s", msg)
             try:
                 self.feishu_notifier.notify_order_issue(

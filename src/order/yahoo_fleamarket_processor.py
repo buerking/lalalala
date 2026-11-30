@@ -726,23 +726,122 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
                 ident["price"] = parsed.get("price")
             if expected_id and ident["item_id"] == expected_id:
                 ident["matched"] = True
+        try:
+            cur_url = driver.current_url or ""
+        except Exception:
+            cur_url = ""
+        url_id = (
+            item_id_from_url(cur_url) or extract_yahoo_item_id(cur_url) or ""
+        ).strip()
+        parsed_id = str(ident.get("item_id") or "").strip()
+        if url_id and not parsed_id:
+            ident["item_id"] = url_id
+        elif (
+            expected_id
+            and url_id
+            and url_id.lower() == expected_id.lower()
+            and parsed_id
+            and parsed_id.lower() != expected_id.lower()
+        ):
+            self.logger.warning(
+                "雅虎闲置：页面解析 id=%s 与 URL id=%s 不一致，以 URL 为准",
+                parsed_id,
+                url_id,
+            )
+            ident["item_id"] = url_id
+        if expected_id and ident["item_id"] == expected_id:
+            ident["matched"] = True
         return ident
+
+    def _yahoo_current_item_id(self, driver) -> str:
+        try:
+            cur = driver.current_url or ""
+        except Exception:
+            cur = ""
+        return (item_id_from_url(cur) or extract_yahoo_item_id(cur) or "").strip()
+
+    def _yahoo_focus_main_window(self, driver) -> None:
+        try:
+            handles = list(driver.window_handles or [])
+        except Exception:
+            return
+        if not handles:
+            return
+        try:
+            driver.switch_to.window(handles[0])
+        except Exception:
+            pass
+
+    def _hard_goto_yahoo_item(self, driver, product_url: str, item_id: str) -> None:
+        """
+        卸掉上一件商品的 Next.js 残留页再打开本单。
+        同一浏览器连下多单时，driver.get 超时会 window.stop()，DOM 仍停在旧 item。
+        """
+        self._yahoo_focus_main_window(driver)
+        target = (product_url or "").split("#")[0].strip()
+        try:
+            driver.get("about:blank")
+        except TimeoutException:
+            try:
+                driver.execute_script("window.stop();")
+            except Exception:
+                pass
+        except Exception:
+            try:
+                driver.execute_script("window.location.replace('about:blank');")
+            except Exception:
+                pass
+        time.sleep(0.25)
+        try:
+            driver.execute_script("window.location.replace(arguments[0]);", target)
+        except Exception:
+            try:
+                driver.get(target)
+            except TimeoutException:
+                cur_id = self._yahoo_current_item_id(driver)
+                if item_id and cur_id.lower() == item_id.lower():
+                    try:
+                        driver.execute_script("window.stop();")
+                    except Exception:
+                        pass
+                else:
+                    self.logger.warning(
+                        "雅虎闲置：硬跳转超时且 URL 未切到目标，不 stop 旧页 item=%s url_item=%s",
+                        item_id,
+                        cur_id or "empty",
+                    )
+        deadline = time.time() + 12.0
+        while time.time() < deadline:
+            cur_id = self._yahoo_current_item_id(driver)
+            if item_id and cur_id.lower() == item_id.lower():
+                return
+            time.sleep(0.3)
 
     def _wait_yahoo_item_page(self, driver, item_id: str, wait_sec: int) -> bool:
         if not item_id:
             return False
-
-        def _ready(d) -> bool:
+        deadline = time.time() + max(1, int(wait_sec))
+        wrong_url_hits = 0
+        while time.time() < deadline:
             try:
-                return bool(self._read_yahoo_item_identity(d, item_id).get("matched"))
+                if self._read_yahoo_item_identity(driver, item_id).get("matched"):
+                    return True
             except Exception:
-                return False
-
-        try:
-            WebDriverWait(driver, max(1, int(wait_sec))).until(_ready)
-            return True
-        except TimeoutException:
-            return bool(self._read_yahoo_item_identity(driver, item_id).get("matched"))
+                pass
+            url_id = self._yahoo_current_item_id(driver)
+            if url_id and url_id.lower() != item_id.lower():
+                wrong_url_hits += 1
+                if wrong_url_hits >= 3:
+                    self.logger.warning(
+                        "雅虎闲置：URL 已是其他商品，停止等待 item=%s url_item=%s",
+                        item_id,
+                        url_id,
+                    )
+                    return False
+            else:
+                wrong_url_hits = 0
+            time.sleep(0.4)
+        return bool(self._read_yahoo_item_identity(driver, item_id).get("matched"))
 
     def _wait_yahoo_checkout_page(self, driver, item_id: str, wait_sec: int) -> bool:
         """点击購入手続きへ后，等到 /item/{id}/order（含 paypayfleamarket-sec）。"""
@@ -771,27 +870,109 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
     def _open_yahoo_item_page(
         self, driver, product_url: str, item_id: str, wait_sec: int
     ) -> Tuple[bool, str]:
-        """导航并等到 __NEXT_DATA__/canonical 的商品 id 就是本单，避免读上一件残留页。"""
+        """about:blank 卸旧页再打开本单，避免连单时停在上一件商品。"""
         last_err = "商品页未切到目标商品"
-        for attempt in (1, 2):
+        ident_wait = min(12, max(4, int(wait_sec or 12)))
+        leftover = ""
+        max_attempts = max(3, int(self.y_cfg.get("open_item_retry", 3) or 3))
+        for attempt in range(1, max_attempts + 1):
             try:
-                self.browser_manager.navigate(product_url)
+                self._hard_goto_yahoo_item(driver, product_url, item_id)
             except Exception as e:
-                return False, "打开商品页失败: %s" % e
-            ok = self._wait_yahoo_item_page(driver, item_id, wait_sec)
+                last_err = "打开商品页失败: %s" % e
+                self.logger.warning("雅虎闲置：%s（%s/%s）", last_err, attempt, max_attempts)
+                continue
+            self._wait_yahoo_item_page(driver, item_id, ident_wait)
             extra = float(self.y_cfg.get("wait_after_product_load_seconds", 2))
             if extra > 0:
                 time.sleep(extra)
             ident = self._read_yahoo_item_identity(driver, item_id)
             if ident.get("matched"):
+                if leftover:
+                    self.logger.info(
+                        "雅虎闲置：硬刷新后已切到目标商品 leftover=%s item=%s attempt=%s",
+                        leftover,
+                        item_id,
+                        attempt,
+                    )
                 return True, ""
-            last_err = "商品页未切到目标商品 item=%s 当前=%s" % (
-                item_id,
-                ident.get("item_id") or "empty",
+            try:
+                cur = driver.current_url or ""
+            except Exception:
+                cur = ""
+            try:
+                title = (driver.title or "").strip()[:80]
+            except Exception:
+                title = ""
+            page_id = str(ident.get("item_id") or "").strip() or "empty"
+            if page_id not in ("empty", item_id) and not leftover:
+                leftover = page_id
+            last_err = (
+                "商品页未切到目标商品 item=%s 当前=%s leftover=%s url=%s title=%s"
+                % (item_id, page_id, leftover or "-", cur, title)
             )
-            if attempt == 1:
-                self.logger.warning("雅虎闲置：%s，再导航一次", last_err)
+            if attempt < max_attempts:
+                self.logger.warning(
+                    "雅虎闲置：%s，about:blank 后重开（%s/%s）",
+                    last_err,
+                    attempt,
+                    max_attempts,
+                )
         return False, last_err
+
+    def _yahoo_missing_buy_button_reason(
+        self, driver, item_id: str, waited: int
+    ) -> str:
+        """购买按钮超时：区分已售出 / 登录 / 验证 / 页面异常。"""
+        try:
+            cur = driver.current_url or ""
+        except Exception:
+            cur = ""
+        try:
+            title = (driver.title or "").strip()[:80]
+        except Exception:
+            title = ""
+        snap: Dict[str, Any] = {}
+        try:
+            snap = self.read_bargain_page_state(driver, item_id) or {}
+        except Exception:
+            snap = {}
+        src = ""
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        page_id = str(snap.get("page_item_id") or "")
+        buy_kind = str(snap.get("buy_kind") or "none")
+        if snap.get("sold"):
+            return (
+                "商品已售出或已删除，页面无购买按钮 item=%s page_id=%s url=%s title=%s"
+                % (item_id, page_id or "empty", cur, title)
+            )
+        loc = (cur + " " + title).lower()
+        if "login.yahoo" in loc or "/login" in loc:
+            return (
+                "商品页疑似未登录，未出现购买按钮 item=%s url=%s title=%s"
+                % (item_id, cur, title)
+            )
+        if "認証" in src[:4000] or "captcha" in src[:4000].lower():
+            return (
+                "商品页疑似验证码/人机验证，未出现购买按钮 item=%s url=%s title=%s"
+                % (item_id, cur, title)
+            )
+        return (
+            "商品页在 %s 秒内未出现购买按钮 #item_buy_button item=%s page_id=%s "
+            "buy_kind=%s sold=%s url=%s title=%s"
+            % (
+                waited,
+                item_id,
+                page_id or "empty",
+                buy_kind,
+                bool(snap.get("sold")),
+                cur,
+                title,
+            )
+        )
 
     @staticmethod
     def _listing_title_core(title: str) -> str:
@@ -1690,8 +1871,10 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         if wrong:
             return self._fail_wrong_item(order, wrong)
 
+        # 已确认是本单详情页后再等购买按钮（配置默认 45 秒）
+        btn_wait = max(8, int(buy_wait or 45))
         try:
-            WebDriverWait(driver, min(15, buy_wait)).until(
+            WebDriverWait(driver, btn_wait).until(
                 EC.presence_of_element_located((By.CSS_SELECTOR, "a#item_buy_button"))
             )
             self.logger.info(
@@ -1699,10 +1882,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
                 driver.current_url or "",
             )
         except TimeoutException:
-            msg = (
-                "商品页在 %s 秒内未出现购买按钮 #item_buy_button，可能未登录/已售出/页面异常 item=%s"
-                % (buy_wait, item_id)
-            )
+            msg = self._yahoo_missing_buy_button_reason(driver, item_id, btn_wait)
             self.logger.warning(msg)
             try:
                 self._handle_order_issue(order, [msg], reason="雅虎闲置不可购")
@@ -1713,7 +1893,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         # 页面兜底：无购买按钮则视为不可买
         clickable = self._find_item_buy_button(driver)
         if clickable is None:
-            msg = "页面上未找到购买按钮 #item_buy_button，可能已售出或不可购 item=%s" % item_id
+            msg = self._yahoo_missing_buy_button_reason(driver, item_id, 0)
             self.logger.warning(msg)
             try:
                 self._handle_order_issue(order, [msg], reason="雅虎闲置不可购")

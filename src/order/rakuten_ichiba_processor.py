@@ -29,7 +29,9 @@ from src.order.rakuten_ichiba_seller_rules import (
 from src.order.added_cart_callback import send_added_cart_callback
 from src.order.cancel_order import (
     LIMIT_CANCEL_REASON,
+    LIMIT_CANCEL_TICKET,
     LIMIT_CANCEL_USER_LOG,
+    STOCK_QTY_CANCEL_REASON,
     auto_cancel_and_notify,
     looks_like_purchase_limit,
 )
@@ -2912,6 +2914,41 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             return el
         return None
 
+    def _cart_qty_select_info(self, driver, product_key: str) -> Dict[str, Any]:
+        """购物车该行数量下拉的选项 / 上限。找不到控件则 found=False。"""
+        info: Dict[str, Any] = {
+            "found": False,
+            "options": [],
+            "max": None,
+            "current": None,
+        }
+        try:
+            self._ensure_cart_page(driver, quick=True)
+            row = self._find_cart_row_for_key(driver, product_key)
+            if row is None:
+                return info
+            el = self._find_cart_quantity_select(driver, row)
+            if el is None:
+                return info
+            info["found"] = True
+            opts: List[int] = []
+            try:
+                for option in Select(el).options:
+                    raw = (option.get_attribute("value") or option.text or "").strip()
+                    if re.fullmatch(r"\d+\+?", raw):
+                        n = int(raw.rstrip("+"))
+                        if n > 0 and n not in opts:
+                            opts.append(n)
+            except Exception:
+                opts = []
+            info["options"] = opts
+            if opts:
+                info["max"] = max(opts)
+            info["current"] = self._read_control_quantity(el) or None
+        except Exception:
+            return info
+        return info
+
     def _try_set_quantity_in_cart(self, driver, product_key: str, quantity: int) -> bool:
         qty = max(1, min(100, int(quantity or 1)))
         self._ensure_cart_page(driver, quick=True)
@@ -2924,6 +2961,20 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         if el is None:
             self.logger.info("乐天市场：购物车行无可用数量控件 key=%s", product_key)
             return False
+        opt_vals: List[str] = []
+        try:
+            for option in Select(el).options:
+                raw = (option.get_attribute("value") or option.text or "").strip()
+                if raw:
+                    opt_vals.append(raw)
+        except Exception:
+            opt_vals = []
+        self.logger.info(
+            "乐天市场：购物车数量控件 options=%s 目标=%s key=%s",
+            opt_vals,
+            qty,
+            product_key,
+        )
         if not self._apply_quantity_to_control(
             driver, el, qty, allow_partial=False
         ):
@@ -4409,6 +4460,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         数量兜底：详情页设数量 → 加购 → 购物车改数量 → 逐件补加。
         任一环节成功且购物车总量匹配即通过。
         """
+        self._qty_stall_count = 0
         if self._cart_contains_expected_products(driver, expected_products, quick=True):
             return True
 
@@ -4420,6 +4472,22 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                     driver, expected_products, quick=True
                 ):
                     return True
+            current = self._get_cart_quantity_for_key(driver, product_key)
+            cap_info = self._cart_qty_select_info(driver, product_key)
+            cap = cap_info.get("max")
+            if (
+                cap is not None
+                and current > 0
+                and cap <= current < target_qty
+            ):
+                reason = (
+                    "购物车数量上限为 %s（选项=%s），订单要 %s，当前=%s；"
+                    "属库存/店铺限购，停止逐件补加"
+                    % (cap, cap_info.get("options"), target_qty, current)
+                )
+                self.logger.warning("乐天市场：%s key=%s", reason, product_key)
+                self._last_qty_fail_reason = reason
+                return False
 
         max_attempts = max(2, max(0, target_qty - max(current, 0)) + 3)
         for attempt in range(max_attempts):
@@ -4476,6 +4544,26 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             if not clicked:
                 break
             time.sleep(float(self.ri_cfg.get("wait_after_add_click_seconds", 1.2)))
+            new_qty = self._get_cart_quantity_for_key(driver, product_key)
+            if new_qty <= current:
+                stall = int(getattr(self, "_qty_stall_count", 0) or 0) + 1
+                self._qty_stall_count = stall
+                self.logger.warning(
+                    "乐天市场：补加后数量未增加 prev=%s now=%s stall=%s key=%s",
+                    current,
+                    new_qty,
+                    stall,
+                    product_key,
+                )
+                if stall >= 2:
+                    self._last_qty_fail_reason = (
+                        "两次逐件补加后购物车数量仍为 %s（订单要 %s），"
+                        "店铺二次加购不叠加件数"
+                        % (new_qty, target_qty)
+                    )
+                    break
+            else:
+                self._qty_stall_count = 0
 
         # 补加循环结束后若仍超量，再尝试一次下调
         current = self._get_cart_quantity_for_key(driver, product_key)
@@ -4899,6 +4987,15 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             actual = "err:%s" % e
         lines.append("cart_expected: %s" % expected)
         lines.append("cart_actual: %s" % actual)
+        diagnosis = str(getattr(self, "_last_qty_fail_reason", "") or "").strip()
+        if not diagnosis:
+            diagnosis = self._diagnose_add_qty_fail(
+                product, expected, actual, url
+            )
+        if diagnosis:
+            lines.append("diagnosis: %s" % diagnosis)
+            if not str(getattr(self, "_last_qty_fail_reason", "") or "").strip():
+                self._last_qty_fail_reason = diagnosis
 
         snap = None
         try:
@@ -4955,7 +5052,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 try { body = (document.body && document.body.innerText) || ''; } catch (e) {}
                 var compact = body.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
                 ['かごに追加', '購入手続きへ', '売り切れ', '在庫なし', 'カートに商品がありません',
-                 'ログイン', 'この商品は購入できません', 'お取り扱いできません'].forEach(function(m) {
+                 'ログイン', 'この商品は購入できません', 'お取り扱いできません',
+                 '在庫切れ', '予約商品', 'カートに入れる', '買い物かごに入れる'].forEach(function(m) {
                   if (body.indexOf(m) >= 0) out.markers.push(m);
                 });
                 out.body_text = clip(compact, 2200);
@@ -4963,6 +5061,14 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                   '#cart, .cart-page, [id*="cartItem"], form[action*="cart"], '
                   + '[irc="AddToCartPurchaseButtonFixed"], #item, main'
                 ) || document.body;
+                if (htmlTarget && (htmlTarget.outerHTML || '').length < 400) {
+                  var bigger = document.querySelector(
+                    '#rakutenLimitedId_aroundCart, .normal-reserve-addToCartPurchaseButtonFixed, '
+                    + '[class*="buyButton"], main, #item'
+                  ) || document.body;
+                  if ((bigger.outerHTML || '').length > (htmlTarget.outerHTML || '').length)
+                    htmlTarget = bigger;
+                }
                 out.html = clip(htmlTarget && htmlTarget.outerHTML || '', 6500);
                 return out;
                 """
@@ -5009,6 +5115,44 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         self.logger.warning("乐天市场：加购失败页面快照\n%s", dump[:4000])
         return dump
 
+    def _diagnose_add_qty_fail(
+        self,
+        product: Dict[str, Any],
+        expected: Any,
+        actual: Any,
+        url: str,
+    ) -> str:
+        want = 1
+        try:
+            want = max(1, int((product or {}).get("quantity") or 1))
+        except Exception:
+            want = 1
+        product_url = str((product or {}).get("url") or "").strip()
+        key = self._product_cart_key(product_url)
+        on_pdp = "item.rakuten.co.jp" in (url or "") and "cart.step" not in (url or "")
+        if not actual or actual == "None" or (
+            isinstance(actual, str) and actual.startswith("err:")
+        ):
+            if on_pdp:
+                return (
+                    "仍停在详情页，加购未进入购物车"
+                    "（可能无按钮、售罄、预约空壳或加购点击未生效）"
+                )
+            return "购物车核验为空 expected=%s" % expected
+        got = 0
+        if isinstance(actual, dict):
+            try:
+                got = int(self._lookup_cart_quantity(actual, key) or 0)
+            except Exception:
+                got = 0
+        if got and got < want:
+            return (
+                "商品已在购物车但数量不足 actual=%s expected=%s。"
+                "常见原因：购物车下拉上限，或二次加购不叠加件数。"
+                % (got, want)
+            )
+        return "购物车核验未通过 expected=%s actual=%s" % (expected, actual)
+
     def _add_product_to_cart(
         self,
         driver,
@@ -5020,6 +5164,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         self._remember_shop_cart_from_url(product_url)
         target_qty = max(1, int(product.get("quantity") or 1))
         product_key = self._product_cart_key(product_url)
+        self._last_qty_fail_reason = ""
+        self._qty_stall_count = 0
 
         # 1) 详情页尝试设数量后加购（固定 → 浮动）
         # 任一路径只要点过加购，即使数量不够也走 reconcile（购物车改数 / 逐件补加）
@@ -5063,10 +5209,10 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             return
 
         dump = self._capture_add_fail_page_dump(driver, product, expected_products)
-        raise RakutenAddCartVerifyFailed(
-            "固定区域及浮动区域加购后，购物车均未核验到预期商品",
-            dump=dump,
-        )
+        reason = str(getattr(self, "_last_qty_fail_reason", "") or "").strip()
+        if not reason:
+            reason = "固定区域及浮动区域加购后，购物车均未核验到预期商品"
+        raise RakutenAddCartVerifyFailed(reason, dump=dump)
 
     def _try_claim_coupon(self, driver) -> None:
         """领券默认关闭。历史逻辑保留但不执行，避免打开券页拖慢整单。"""
@@ -5586,16 +5732,94 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         return "限购商品已达上限: " + "；".join(hits[:3])
 
     def _handle_purchase_limit_cancel(self, order: Dict[str, Any], messages: List[str]) -> None:
+        msgs = [LIMIT_CANCEL_TICKET] + [str(m) for m in (messages or []) if str(m).strip()]
         auto_cancel_and_notify(
             order,
             self.config,
-            messages,
+            msgs,
             reason=LIMIT_CANCEL_REASON,
             feishu_notifier=self.feishu_notifier,
             logger=self.logger,
             ticket_creator=self.ticket_creator,
             human_reason="乐天市场限购自动删单失败，请人工处理。",
             user_log=LIMIT_CANCEL_USER_LOG,
+            ticket_on_success=True,
+        )
+
+    @staticmethod
+    def _is_cart_qty_cap_fail(err_text: str, dump: str = "") -> bool:
+        blob = "%s\n%s" % (err_text or "", dump or "")
+        keys = (
+            "购物车数量上限",
+            "属库存/店铺限购",
+            "二次加购不叠加件数",
+            "商品已在购物车但数量不足",
+        )
+        return any(k in blob for k in keys)
+
+    def _stock_qty_user_texts(
+        self, product: Dict[str, Any], err_text: str, dump: str = ""
+    ) -> Tuple[str, str]:
+        """返回 (用户订单日志, 工单首句)。"""
+        want = 1
+        try:
+            want = max(1, int((product or {}).get("quantity") or 1))
+        except Exception:
+            want = 1
+        blob = "%s\n%s" % (err_text or "", dump or "")
+        got = 0
+        m = re.search(r"数量上限为\s*(\d+)", blob)
+        if m:
+            got = int(m.group(1))
+        if not got:
+            m = re.search(r"actual\s*=\s*(\d+)", blob)
+            if m:
+                got = int(m.group(1))
+        if not got:
+            m = re.search(r"当前=(\d+)", blob)
+            if m:
+                got = int(m.group(1))
+        url = str((product or {}).get("url") or "").strip()
+        if got > 0:
+            ticket = (
+                "已退款。该店铺当前最多可买 %s 件，订单需要 %s 件，无法按原数量购买。"
+                "建议按实际可买数量下单，可尝试分多笔下单。"
+                % (got, want)
+            )
+            user_log = (
+                "该商品店铺当前最多可买 %s 件（订单要 %s 件），无法按原数量下单，已为您删单退款。"
+                "建议按实际可买数量下单，或拆成多笔订单。"
+                % (got, want)
+            )
+        else:
+            ticket = LIMIT_CANCEL_TICKET
+            user_log = LIMIT_CANCEL_USER_LOG
+        if url:
+            ticket = "%s 商品：%s" % (ticket, url)
+        return user_log[:500], ticket
+
+    def _handle_stock_qty_limit_cancel(
+        self,
+        order: Dict[str, Any],
+        product: Dict[str, Any],
+        err_text: str,
+        dump: str = "",
+    ) -> None:
+        user_log, ticket = self._stock_qty_user_texts(product, err_text, dump)
+        msgs = [ticket]
+        if err_text:
+            msgs.append(err_text)
+        auto_cancel_and_notify(
+            order,
+            self.config,
+            msgs,
+            reason=STOCK_QTY_CANCEL_REASON,
+            feishu_notifier=self.feishu_notifier,
+            logger=self.logger,
+            ticket_creator=self.ticket_creator,
+            human_reason="乐天市场库存/件数不足自动删单失败，请人工处理。",
+            user_log=user_log,
+            ticket_on_success=True,
         )
 
     def _shop_checkout(self, driver) -> None:
@@ -6112,6 +6336,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 )
             except Exception as e:
                 err_text = str(e)
+                dump = ""
+                if isinstance(e, RakutenAddCartVerifyFailed):
+                    dump = e.dump or ""
                 if "sold-out" in err_text.lower() or "purchasecondition=sold" in err_text.lower():
                     msg = "商品已售罄，无法加购: %s" % purl
                 elif "乐天书店" in err_text and not verified_products:
@@ -6123,9 +6350,6 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 else:
                     msg = "加购失败: %s url=%s" % (err_text, purl)
                 self.logger.error(msg)
-                dump = ""
-                if isinstance(e, RakutenAddCartVerifyFailed):
-                    dump = e.dump or ""
                 if not dump:
                     try:
                         dump = self._capture_add_fail_page_dump(
@@ -6133,6 +6357,16 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                         )
                     except Exception as dump_err:
                         dump = "页面快照采集失败: %s" % dump_err
+                if self._is_cart_qty_cap_fail(err_text, dump):
+                    self.logger.warning(
+                        "乐天市场：购物车件数不足/限购，改为删单退款 order=%s %s",
+                        order_id,
+                        err_text,
+                    )
+                    self._handle_stock_qty_limit_cancel(
+                        order, product, err_text, dump
+                    )
+                    return False, self._make_summary(order, failure_reason=msg)
                 extra = "乐天市场"
                 if dump:
                     extra = extra + "\n\n" + dump
