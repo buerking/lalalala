@@ -227,6 +227,16 @@ def _unwrap_afl_product_url(url: str) -> str:
     return raw
 
 
+class RakutenIchibaHandoffNeeded(Exception):
+    """书店链接打开后落到 item.rakuten.co.jp 普通店铺，应转交市场流程。"""
+
+    def __init__(self, url: str = ""):
+        self.url = (url or "").strip()
+        super().__init__(
+            "商品已跳转乐天市场详情页，需转交市场流程: %s" % self.url
+        )
+
+
 def is_kobo_ebook_url(url: str) -> bool:
     """Kobo 电子书：不能走书店实体「買い物かご」。"""
     blob = " ".join(
@@ -347,6 +357,82 @@ class RakutenBooksOrderProcessor(LoggerMixin):
 
     def _is_ichiba_handoff(self) -> bool:
         return bool(self.rb_cfg.get("handoff_from_ichiba"))
+
+    @staticmethod
+    def _looks_like_ichiba_pdp(url: str) -> bool:
+        """item.rakuten.co.jp 普通店铺详情（不含 /book/ 书店店铺）。"""
+        u = (url or "").strip().lower()
+        if "item.rakuten.co.jp/" not in u:
+            return False
+        if "item.rakuten.co.jp/book/" in u:
+            return False
+        if "item.rakuten.co.jp/book%" in u:
+            return False
+        return True
+
+    def _handoff_to_ichiba_processor(
+        self,
+        order: Dict[str, Any],
+        products: List[Dict[str, Any]],
+        landed_url: str = "",
+        source_url: str = "",
+    ) -> Tuple[bool, Dict[str, Any]]:
+        """书店单实际是市场商品：同浏览器转交市场流程，回调仍用本单拉单身份。"""
+        from src.order.rakuten_ichiba_processor import RakutenIchibaOrderProcessor
+
+        landed = (landed_url or "").strip()
+        src = (source_url or "").strip()
+        srcs = products or order.get("products") or []
+        only_one = len(srcs) == 1
+        rows: List[Dict[str, Any]] = []
+        for p in srcs:
+            row = dict(p)
+            u = str(row.get("url") or "").strip()
+            if landed and (only_one or (src and u == src)):
+                row["url"] = landed
+            rows.append(row)
+
+        snap = self._pull_site_from_order(order)
+        books_pc = (
+            snap.get("pc_mark") or self._ensure_callback_pc_mark(order) or ""
+        ).strip()
+        books_store = (snap.get("store_name") or self._store_name(order) or "").strip()
+        books_card = (
+            snap.get("credit_card") or self._credit_card_label(order) or ""
+        ).strip()
+
+        cfg = dict(self.config)
+        ri = dict(cfg.get("rakuten_ichiba") or {})
+        api = dict(cfg.get("order_api") or {})
+        if books_pc:
+            api["pc_mark"] = books_pc
+        if books_store:
+            ri["store_name"] = books_store
+        if books_card:
+            ri["add_no_credit_card"] = books_card
+        ri["handoff_from_books"] = True
+        cfg["order_api"] = api
+        cfg["rakuten_ichiba"] = ri
+
+        order2 = dict(order)
+        if rows:
+            order2["products"] = rows
+        order2["_pull_site"] = {
+            "pc_mark": books_pc,
+            "store_name": books_store,
+            "credit_card": books_card,
+        }
+        order2["_handoff_from_books"] = True
+        self.logger.info(
+            "乐天书店：订单 %s 打开后为市场商品，转交市场流程 url=%s "
+            "PcMark=%s StoreName=%s",
+            order.get("order_id"),
+            landed or (rows[0].get("url") if rows else ""),
+            books_pc,
+            books_store,
+        )
+        ichiba = RakutenIchibaOrderProcessor(cfg, self.browser_manager)
+        return ichiba.process_order(order2)
 
     def _pull_site_from_order(self, order: Optional[Dict[str, Any]] = None) -> Dict[str, str]:
         """拉单站身份快照（市场→书店转交流程时写入 order._pull_site）。"""
@@ -1018,6 +1104,18 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             )
         self._navigate(driver, target)
         time.sleep(float(self.rb_cfg.get("wait_after_pdp_load_seconds", 2)))
+        landed = ""
+        try:
+            landed = str(driver.current_url or "").strip()
+        except Exception:
+            landed = ""
+        if self._looks_like_ichiba_pdp(landed):
+            self.logger.warning(
+                "乐天书店：打开后落到市场详情页，转交市场流程 %s → %s",
+                target,
+                landed,
+            )
+            raise RakutenIchibaHandoffNeeded(landed)
         add_btn_css = (
             self.rb_cfg.get("add_to_cart_button_css") or "button.new_addToCart"
         ).strip()
@@ -2213,6 +2311,10 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                     purl,
                 )
                 self._add_product_to_cart(driver, purl, group_qty)
+            except RakutenIchibaHandoffNeeded as e:
+                return self._handoff_to_ichiba_processor(
+                    order, raw_products, e.url, purl
+                )
             except Exception as e:
                 msg = "加购失败: %s url=%s" % (e, purl)
                 self.logger.error(msg)

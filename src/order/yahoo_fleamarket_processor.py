@@ -802,48 +802,50 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         except Exception:
             pass
 
+    def _yahoo_page_unopened(self, driver) -> bool:
+        try:
+            cur = (driver.current_url or "").strip().lower()
+        except Exception:
+            cur = ""
+        if (not cur) or cur.startswith("about:") or cur in ("data:,",):
+            return True
+        return self._yahoo_chrome_unreachable(driver)
+
     def _hard_goto_yahoo_item(self, driver, product_url: str, item_id: str) -> None:
         """
-        卸掉上一件商品的 Next.js 残留页再打开本单。
-        同一浏览器连下多单时，driver.get 超时会 window.stop()，DOM 仍停在旧 item。
+        打开本单商品页。仅当当前 URL 已是另一件商品时才 about:blank 卸旧页，
+        避免网络差时卸页后跳不出去、一直停在空白页。
         """
         self._yahoo_focus_main_window(driver)
         target = (product_url or "").split("#")[0].strip()
-        try:
-            driver.get("about:blank")
-        except TimeoutException:
+        cur_id = self._yahoo_current_item_id(driver)
+        leftover = bool(
+            cur_id and item_id and cur_id.lower() != item_id.lower()
+        )
+        if leftover:
+            self.logger.info(
+                "雅虎闲置：当前停在其他商品 %s，先卸页再打开 %s",
+                cur_id,
+                item_id,
+            )
             try:
-                driver.execute_script("window.stop();")
+                self.browser_manager.navigate("about:blank")
             except Exception:
                 pass
-        except Exception:
-            try:
-                driver.execute_script("window.location.replace('about:blank');")
-            except Exception:
-                pass
-        time.sleep(0.25)
-        try:
-            driver.execute_script("window.location.replace(arguments[0]);", target)
-        except Exception:
-            try:
-                driver.get(target)
-            except TimeoutException:
-                cur_id = self._yahoo_current_item_id(driver)
-                if item_id and cur_id.lower() == item_id.lower():
-                    try:
-                        driver.execute_script("window.stop();")
-                    except Exception:
-                        pass
-                else:
-                    self.logger.warning(
-                        "雅虎闲置：硬跳转超时且 URL 未切到目标，不 stop 旧页 item=%s url_item=%s",
-                        item_id,
-                        cur_id or "empty",
-                    )
-        deadline = time.time() + 12.0
+            time.sleep(0.2)
+        self.browser_manager.navigate(target)
+        if item_id and self._yahoo_current_item_id(driver).lower() == item_id.lower():
+            return
+        if self._yahoo_page_unopened(driver):
+            self.logger.warning(
+                "雅虎闲置：导航后仍空白/错误页，再打开一次 item=%s", item_id
+            )
+            self.browser_manager.navigate(target)
+        deadline = time.time() + 8.0
         while time.time() < deadline:
-            cur_id = self._yahoo_current_item_id(driver)
-            if item_id and cur_id.lower() == item_id.lower():
+            if item_id and self._yahoo_current_item_id(driver).lower() == item_id.lower():
+                return
+            if self._yahoo_chrome_unreachable(driver):
                 return
             time.sleep(0.3)
 
@@ -911,11 +913,11 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
     def _open_yahoo_item_page(
         self, driver, product_url: str, item_id: str, wait_sec: int
     ) -> Tuple[bool, str]:
-        """about:blank 卸旧页再打开本单，避免连单时停在上一件商品。"""
+        """打开本单商品页。网络打不开时返回「商品页打不开」，不要写成商品不符。"""
         last_err = "商品页未切到目标商品"
         ident_wait = min(12, max(4, int(wait_sec or 12)))
         leftover = ""
-        max_attempts = max(3, int(self.y_cfg.get("open_item_retry", 3) or 3))
+        max_attempts = max(2, int(self.y_cfg.get("open_item_retry", 2) or 2))
         for attempt in range(1, max_attempts + 1):
             try:
                 self._hard_goto_yahoo_item(driver, product_url, item_id)
@@ -931,7 +933,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             if ident.get("matched"):
                 if leftover:
                     self.logger.info(
-                        "雅虎闲置：硬刷新后已切到目标商品 leftover=%s item=%s attempt=%s",
+                        "雅虎闲置：卸旧页后已切到目标商品 leftover=%s item=%s attempt=%s",
                         leftover,
                         item_id,
                         attempt,
@@ -945,6 +947,17 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
                 title = (driver.title or "").strip()[:80]
             except Exception:
                 title = ""
+            if self._yahoo_page_unopened(driver) or self._is_generic_listing_title(
+                title
+            ):
+                last_err = (
+                    "商品页打不开（网络超时/空白页）item=%s url=%s title=%s"
+                    % (item_id, cur or "about:blank", title)
+                )
+                self.logger.warning(
+                    "雅虎闲置：%s（%s/%s）", last_err, attempt, max_attempts
+                )
+                continue
             page_id = str(ident.get("item_id") or "").strip() or "empty"
             if page_id not in ("empty", item_id) and not leftover:
                 leftover = page_id
@@ -954,12 +967,28 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             )
             if attempt < max_attempts:
                 self.logger.warning(
-                    "雅虎闲置：%s，about:blank 后重开（%s/%s）",
+                    "雅虎闲置：%s，再打开一次（%s/%s）",
                     last_err,
                     attempt,
                     max_attempts,
                 )
         return False, last_err
+
+    @staticmethod
+    def _open_fail_is_network(err: str) -> bool:
+        blob = str(err or "").lower()
+        keys = (
+            "about:blank",
+            "商品页打不开",
+            "网络超时",
+            "空白页",
+            "timed out",
+            "timeout",
+            "http 0",
+            "getaddrinfo",
+            "打不开或标题未就绪",
+        )
+        return any(k in blob for k in keys)
 
     def _yahoo_missing_buy_button_reason(
         self, driver, item_id: str, waited: int
@@ -1941,6 +1970,13 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         )
         if not ok_open:
             msg = open_err or "打开商品页失败"
+            if self._open_fail_is_network(msg) or self._yahoo_page_unopened(driver):
+                self.logger.warning(
+                    "雅虎闲置：商品页网络打不开，本轮跳过、不人工单 order=%s %s",
+                    order_id,
+                    msg,
+                )
+                return False, self._make_summary(order, failure_reason=msg)
             self.logger.error("雅虎闲置：%s order=%s", msg, order_id)
             try:
                 self._handle_order_issue(
