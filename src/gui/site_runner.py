@@ -647,6 +647,37 @@ class SiteRunner:
                 self._logger().warning("禁售飞书失败 order=%s: %s", oid, e)
         return kept
 
+    def _apply_yahoo_network_retry_queue(
+        self, orders: List[Dict[str, Any]]
+    ) -> List[Dict[str, Any]]:
+        """冷却中/已放弃的网络失败单本轮不打开商品页，等下一轮定时任务。"""
+        from src.order.yahoo_network_retry_queue import YahooNetworkRetryQueue
+
+        q = YahooNetworkRetryQueue(self.merged_config)
+        q.begin_run()
+        ids = [str(o.get("order_id") or "").strip() for o in orders]
+        removed = q.reconcile_fetched(ids)
+        if removed:
+            self._logger().info(
+                "雅虎闲置：失败队列中 %s 单已不在拉单列表，已清除", removed
+            )
+        due, cooling, gave_up = q.partition_orders(orders)
+        if cooling:
+            self._logger().info(
+                "雅虎闲置：失败队列冷却中跳过 %s 单，下次不早于 %s",
+                len(cooling),
+                q.soonest_retry_label() or "-",
+            )
+        if gave_up:
+            self._logger().warning(
+                "雅虎闲置：失败队列已放弃 %s 单（待后台订单消失）: %s",
+                len(gave_up),
+                ", ".join(
+                    str(o.get("order_id") or "") for o in gave_up[:8]
+                ),
+            )
+        return due
+
     def _process_order_list(
         self,
         orders: List[Dict[str, Any]],
@@ -654,12 +685,34 @@ class SiteRunner:
         summaries: list,
         *,
         phase: str = "",
+        skip_rest_on_network_queue: bool = False,
     ) -> int:
         success_count = 0
         total = len(orders or [])
         if phase:
             self._logger().info("%s：开始处理 %s 单", phase, total)
-        for order in orders or []:
+        skip_rest = False
+        skip_reason = ""
+        for idx, order in enumerate(orders or []):
+            if skip_rest:
+                rest = list(orders[idx:])
+                self._logger().info(
+                    "雅虎闲置：本轮网络失败，其余 %s 单不打开商品页，留待下一轮定时任务",
+                    len(rest),
+                )
+                try:
+                    from src.order.yahoo_network_retry_queue import (
+                        YahooNetworkRetryQueue,
+                    )
+
+                    q = YahooNetworkRetryQueue(self.merged_config)
+                    for rest_order in rest:
+                        q.note_waiting(
+                            rest_order, skip_reason or "本轮站点网络失败，下一轮再试"
+                        )
+                except Exception:
+                    pass
+                break
             try:
                 ok, summary = process_fn(order)
                 summaries.append(summary)
@@ -672,11 +725,23 @@ class SiteRunner:
                             self.merged_config, order.get("order_id")
                         )
                 else:
-                    self._logger().error(
-                        "订单 %s 未成功: %s",
-                        order.get("order_id") or order.get("order_no") or "未知",
-                        (summary or {}).get("failure_reason") or "无失败原因",
-                    )
+                    oid = order.get("order_id") or order.get("order_no") or "未知"
+                    reason = (summary or {}).get("failure_reason") or "无失败原因"
+                    if (summary or {}).get("network_retry_gave_up"):
+                        self._logger().error(
+                            "订单 %s 网络失败次数用尽，已转人工: %s", oid, reason
+                        )
+                    elif (summary or {}).get("network_retry_queued"):
+                        self._logger().warning(
+                            "订单 %s 已入失败队列，下一轮定时任务再试: %s",
+                            oid,
+                            reason,
+                        )
+                        if skip_rest_on_network_queue:
+                            skip_rest = True
+                            skip_reason = str(reason or "")
+                    else:
+                        self._logger().error("订单 %s 未成功: %s", oid, reason)
             except Exception as e:
                 self._logger().error("处理订单异常: %s", e, exc_info=True)
                 order_no = str(order.get("order_no") or order.get("order_id") or "未知")
@@ -885,16 +950,22 @@ class SiteRunner:
             self._logger().info("获取到 %s 个订单", len(orders))
             market_phase = "乐天市场" if self.adapter == "rakuten" else ""
             orders = self._screen_prohibited_orders(orders, phase=market_phase)
-            if orders:
-                success_count += self._process_order_list(
-                    orders,
-                    order_processor.process_order,
-                    summaries,
-                    phase=market_phase,
-                )
-                market_n = len(orders)
-            else:
+            if not orders:
                 self._logger().info("本轮订单均为禁售已跳过")
+            else:
+                if self.adapter == "yahoo_fleamarket":
+                    orders = self._apply_yahoo_network_retry_queue(orders)
+                if orders:
+                    success_count += self._process_order_list(
+                        orders,
+                        order_processor.process_order,
+                        summaries,
+                        phase=market_phase,
+                        skip_rest_on_network_queue=(
+                            self.adapter == "yahoo_fleamarket"
+                        ),
+                    )
+                    market_n = len(orders)
         elif market_fetch_ok:
             if summaries:
                 self._logger().info("本轮仅处理 PayPay 队列")

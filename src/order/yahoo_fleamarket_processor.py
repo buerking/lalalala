@@ -40,6 +40,8 @@ from src.payment.confirm_page_verifier import (
     screenshot_url_or_placeholder,
 )
 from src.utils.logger import LoggerMixin
+from src.utils.retry import is_network_outage_error
+from src.order.yahoo_network_retry_queue import YahooNetworkRetryQueue
 from src.order.yahoo_fleamarket_order_verify import (
     describe_purchase_stall,
     item_id_from_url,
@@ -465,6 +467,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         self.y_cfg = config.get("yahoo_fleamarket") or {}
         self.ticket_creator = TicketCreator(config)
         self.feishu_notifier = FeishuNotifier(config)
+        self._network_retry_q = YahooNetworkRetryQueue(config)
 
     @staticmethod
     def _parse_float_range(v: Any, default_min: float, default_max: float) -> Tuple[float, float]:
@@ -837,10 +840,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         if item_id and self._yahoo_current_item_id(driver).lower() == item_id.lower():
             return
         if self._yahoo_page_unopened(driver):
-            self.logger.warning(
-                "雅虎闲置：导航后仍空白/错误页，再打开一次 item=%s", item_id
-            )
-            self.browser_manager.navigate(target)
+            return
         deadline = time.time() + 8.0
         while time.time() < deadline:
             if item_id and self._yahoo_current_item_id(driver).lower() == item_id.lower():
@@ -855,13 +855,13 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         deadline = time.time() + max(1, int(wait_sec))
         wrong_url_hits = 0
         while time.time() < deadline:
-            if self._yahoo_chrome_unreachable(driver):
+            if self._yahoo_page_unopened(driver) or self._yahoo_chrome_unreachable(driver):
                 try:
                     err_title = (driver.title or "").strip()[:80]
                 except Exception:
                     err_title = ""
                 self.logger.warning(
-                    "雅虎闲置：商品页打不开（Chrome 错误页）item=%s title=%s",
+                    "雅虎闲置：商品页打不开（空白/错误页）item=%s title=%s",
                     item_id,
                     err_title,
                 )
@@ -955,9 +955,12 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
                     % (item_id, cur or "about:blank", title)
                 )
                 self.logger.warning(
-                    "雅虎闲置：%s（%s/%s）", last_err, attempt, max_attempts
+                    "雅虎闲置：%s，本轮不再连打（%s/%s）",
+                    last_err,
+                    attempt,
+                    max_attempts,
                 )
-                continue
+                return False, last_err
             page_id = str(ident.get("item_id") or "").strip() or "empty"
             if page_id not in ("empty", item_id) and not leftover:
                 leftover = page_id
@@ -1499,6 +1502,13 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             if data is not None:
                 self.logger.debug("雅虎商品API：curl 成功 id=%s", item_id)
                 return data, None
+            if is_network_outage_error(error_message=err or ""):
+                self.logger.warning(
+                    "雅虎商品API：curl 网络失败 id=%s err=%s，不再改试 requests",
+                    item_id,
+                    err,
+                )
+                return None, err
             self.logger.warning("雅虎商品API：curl 失败 id=%s err=%s，改试 requests", item_id, err)
 
         data, err = self._fetch_item_via_requests(
@@ -1531,6 +1541,8 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         add_no_response: str = "未请求",
         update_errors: Optional[List[str]] = None,
         runner_pause_requested: bool = False,
+        network_retry_queued: bool = False,
+        network_retry_gave_up: bool = False,
     ) -> Dict[str, Any]:
         d: Dict[str, Any] = {
             "order_no": str(order.get("order_no") or order.get("order_id") or ""),
@@ -1545,7 +1557,95 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         }
         if runner_pause_requested:
             d["runner_pause_requested"] = True
+        if network_retry_queued:
+            d["network_retry_queued"] = True
+        if network_retry_gave_up:
+            d["network_retry_gave_up"] = True
+        oid = str(order.get("order_id") or "").strip()
+        try:
+            if success:
+                self._network_retry_q.complete(oid)
+            elif not network_retry_queued and not network_retry_gave_up:
+                self._network_retry_q.drop(oid)
+        except Exception:
+            pass
         return d
+
+    NETWORK_RETRY_USER_LOG = "下单可能因网络故障尚未成功，稍后将会重试。"
+
+    def _write_network_retry_order_log(self, order: Dict[str, Any], rec: Optional[Dict[str, Any]]) -> None:
+        """用户可见订单日志：网络失败将重试。同一单只写一次。"""
+        if rec and rec.get("order_log_written"):
+            return
+        use_curl = (self.config.get("order_api") or {}).get("use_curl_for_order_api", True)
+        oid = order.get("order_id")
+        try:
+            log_ok, log_err, _ = send_add_order_log_simple(
+                order,
+                self.NETWORK_RETRY_USER_LOG,
+                self.config,
+                use_curl=bool(use_curl),
+            )
+            if log_ok:
+                self._network_retry_q.mark_order_log_written(str(oid or ""))
+                self.logger.info(
+                    "雅虎闲置：已写入用户订单日志 order=%s content=%s",
+                    oid,
+                    self.NETWORK_RETRY_USER_LOG,
+                )
+            else:
+                self.logger.warning(
+                    "雅虎闲置：写入订单日志失败 order=%s err=%s",
+                    oid,
+                    log_err or "",
+                )
+        except Exception as e:
+            self.logger.warning("雅虎闲置：写入订单日志异常 order=%s: %s", oid, e)
+
+    def _defer_network_retry(
+        self, order: Dict[str, Any], reason: str
+    ) -> Tuple[bool, Dict[str, Any]]:
+        rec = self._network_retry_q.mark_failed(order, reason)
+        oid = order.get("order_id")
+        attempts = int((rec or {}).get("attempts") or 0)
+        nxt = str((rec or {}).get("next_retry_at") or "")
+        if rec and rec.get("status") == "gave_up":
+            self.logger.error(
+                "雅虎闲置：失败队列超过上限，转人工 order=%s attempts=%s %s",
+                oid,
+                attempts,
+                reason,
+            )
+            try:
+                self._handle_order_issue(
+                    order,
+                    [
+                        "商品页/接口多次网络打不开，已停止自动重试",
+                        "失败次数=%s" % attempts,
+                        reason,
+                    ],
+                    reason="网络反复失败",
+                )
+            except Exception:
+                pass
+            return False, self._make_summary(
+                order,
+                failure_reason=reason,
+                network_retry_queued=True,
+                network_retry_gave_up=True,
+            )
+        self.logger.warning(
+            "雅虎闲置：已写入失败队列，等下一轮定时任务再试 "
+            "order=%s attempt=%s next=%s %s",
+            oid,
+            attempts,
+            nxt,
+            reason,
+        )
+        self._write_network_retry_order_log(order, rec)
+        return False, self._make_summary(
+            order, failure_reason=reason, network_retry_queued=True
+        )
 
     def _reject_if_prohibited_text(
         self,
@@ -1932,6 +2032,20 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         if not item_id:
             return False, self._make_summary(order, failure_reason="无法从商品 URL 解析 item id: %s" % product_url)
 
+        if self._network_retry_q.should_wait(str(order_id)):
+            nxt = self._network_retry_q.next_retry_label(str(order_id))
+            self.logger.info(
+                "雅虎闲置：失败队列冷却中，本轮不打开商品页 order=%s next=%s",
+                order_id,
+                nxt or "-",
+            )
+            self._network_retry_q.note_waiting(order, "失败队列冷却中")
+            return False, self._make_summary(
+                order,
+                failure_reason="失败队列冷却中，下一轮再试 next=%s" % (nxt or "-"),
+                network_retry_queued=True,
+            )
+
         # 优先 API 校验可买
         data, err = self._fetch_item_status(item_id)
         if data and str(data.get("status", "")).upper() == "SOLD":
@@ -1940,6 +2054,12 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             self._handle_sold_cancel(order, msg)
             return False, self._make_summary(order, failure_reason=msg)
         if err:
+            if is_network_outage_error(error_message=err) or self._open_fail_is_network(
+                err
+            ):
+                return self._defer_network_retry(
+                    order, "商品API网络失败（不打开页面）: %s" % err
+                )
             self.logger.warning("雅虎闲置：商品 API 请求失败（将尝试页面兜底）: %s", err)
         if data:
             api_title = str(data.get("title") or "")
@@ -1971,12 +2091,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         if not ok_open:
             msg = open_err or "打开商品页失败"
             if self._open_fail_is_network(msg) or self._yahoo_page_unopened(driver):
-                self.logger.warning(
-                    "雅虎闲置：商品页网络打不开，本轮跳过、不人工单 order=%s %s",
-                    order_id,
-                    msg,
-                )
-                return False, self._make_summary(order, failure_reason=msg)
+                return self._defer_network_retry(order, msg)
             self.logger.error("雅虎闲置：%s order=%s", msg, order_id)
             try:
                 self._handle_order_issue(
