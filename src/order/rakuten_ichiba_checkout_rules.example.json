@@ -1,5 +1,5 @@
 {
-  "_comment": "复制到 data/rakuten_ichiba_checkout_rules.json 后填写 rules。url_contains 只填店铺 ID，例如 renet3，会同时命中 item.rakuten.co.jp/renet3/ 与 www.rakuten.co.jp/renet3/。",
+  "_comment": "复制到 data/rakuten_ichiba_checkout_rules.json 后填写 rules。url_contains 只填店铺 ID，例如 renet3 / biccamera，会同时命中 item.rakuten.co.jp/renet3/、www.rakuten.co.jp/renet3/，以及店铺自营站 biccamera.rakuten.co.jp/item/。",
   "enabled": true,
   "restore_on_normal_order": true,
   "defaults": {

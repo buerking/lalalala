@@ -130,16 +130,35 @@ _RESERVED_SHOP_SLUGS = {
     "order",
     "basket",
     "step",
+    "afl",
+    "secure",
+    "login",
+    "error",
+    "membership",
+    "card",
+    "point",
 }
 
 _SHOP_PATH_RE = re.compile(r"rakuten\.co\.jp/+([^/?#]+)", re.I)
+_SHOP_HOST_RE = re.compile(
+    r"(?:https?://)?([a-z0-9][a-z0-9_-]{1,40})\.rakuten\.co\.jp(?:[:/?]|$)",
+    re.I,
+)
 _BARE_SHOP_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{1,40}$", re.I)
+
+
+def _maybe_shop_slug(value: str) -> str:
+    slug = (value or "").strip("/").lower()
+    if slug and slug not in _RESERVED_SHOP_SLUGS and _BARE_SHOP_RE.fullmatch(slug):
+        return slug
+    return ""
 
 
 def extract_ichiba_shop_ids(*texts: str) -> set:
     """
     从商品链接或规则针里取出店铺 ID。
-    item.rakuten.co.jp/renet3/xxx 与 www.rakuten.co.jp/renet3/ 都是 renet3。
+    item.rakuten.co.jp/renet3/xxx、www.rakuten.co.jp/renet3/、
+    以及店铺自营站 biccamera.rakuten.co.jp/item/xxx 都算对应店铺。
     """
     shops = set()
     for text in texts:
@@ -149,15 +168,20 @@ def extract_ichiba_shop_ids(*texts: str) -> set:
         blobs = product_url_candidates(raw) or [raw.lower()]
         for blob in blobs:
             for m in _SHOP_PATH_RE.finditer(blob):
-                slug = (m.group(1) or "").strip("/").lower()
-                if slug and slug not in _RESERVED_SHOP_SLUGS:
+                slug = _maybe_shop_slug(m.group(1) or "")
+                if slug:
+                    shops.add(slug)
+            for m in _SHOP_HOST_RE.finditer(blob):
+                slug = _maybe_shop_slug(m.group(1) or "")
+                if slug:
                     shops.add(slug)
         low = raw.lower().strip().strip("/")
-        if _BARE_SHOP_RE.fullmatch(low) and low not in _RESERVED_SHOP_SLUGS:
-            shops.add(low)
+        slug = _maybe_shop_slug(low)
+        if slug:
+            shops.add(slug)
         elif _SHOP_PATH_RE.search(low) is None and "/" in low:
-            first = low.split("/")[0]
-            if _BARE_SHOP_RE.fullmatch(first) and first not in _RESERVED_SHOP_SLUGS:
+            first = _maybe_shop_slug(low.split("/")[0])
+            if first:
                 shops.add(first)
     return shops
 

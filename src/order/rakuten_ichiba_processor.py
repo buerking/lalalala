@@ -3762,14 +3762,18 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 var shipEl = document.getElementById('shippingPostage')
                   || document.getElementById('shippingPostage-s');
                 var shipText = shipEl ? (shipEl.innerText || shipEl.textContent || '') : '';
-                var body = document.body ? (document.body.innerText || '') : '';
-                var free = shipText.indexOf('送料無料') >= 0 || body.indexOf('送料無料') >= 0;
+                // 只认送料单元格本身的「送料無料」。整页广告常有免运文案，会把实收 550 打成 0。
+                var free = shipText.indexOf('送料無料') >= 0;
                 var shipYen = 0;
-                if (!free) {
+                var pending = /未定|未確定|計算/.test(shipText);
+                if (!free && !pending) {
                   var st = (shipText || '').replace(/[^0-9]/g, '');
                   if (st) shipYen = parseInt(st, 10);
                 }
-                return {sub: sub, itemSum: itemSum, free: free, shipYen: shipYen};
+                return {
+                  sub: sub, itemSum: itemSum, free: free,
+                  shipYen: shipYen, shipText: shipText, pending: pending
+                };
                 """
             )
         except Exception as e:
@@ -3783,10 +3787,15 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         operate = 0 if info.get("free") else int(info.get("shipYen") or 0)
         total = goods + operate
         self.logger.info(
-            "乐天市场：独立店购物车金额 goods=%s operate=%s total=%s",
+            "乐天市场：独立店购物车金额 goods=%s operate=%s total=%s "
+            "free=%s pending=%s shipYen=%s shipText=%s",
             goods,
             operate,
             total,
+            bool(info.get("free")),
+            bool(info.get("pending")),
+            int(info.get("shipYen") or 0),
+            str(info.get("shipText") or "").replace("\n", " ")[:80],
         )
         return goods, operate, total
 
@@ -3811,7 +3820,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                   var subs = st.shopItemSubtotals || {};
                   var out = {
                     payment: 0, shipping: 0, itemTotal: 0, lineSum: 0,
+                    fee: 0, shippingFeeType: '',
                     shippingKnown: false, itemKnown: false, paymentKnown: false,
+                    feeKnown: false,
                     shopCount: 0, sampleKeys: []
                   };
                   function num(v) {
@@ -3844,9 +3855,20 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                     if (s.isShippingFree === true || s.shippingFree === true || s.freeShipping === true) {
                       ship = 0;
                     }
+                    var ft = s.shippingFeeType;
+                    if (typeof ft === 'string' && ft && !out.shippingFeeType) {
+                      out.shippingFeeType = ft;
+                      var fu = ft.toUpperCase();
+                      if (ship === null && (fu.indexOf('FREE') >= 0 || fu === 'INCLUDED')) {
+                        ship = 0;
+                      }
+                    }
+                    var fee = pick(s, ['fee', 'charge', 'handlingFee']);
+                    if (fee !== null) { out.fee += fee; out.feeKnown = true; }
                     var it = pick(s, [
-                      'itemTotal', 'itemsTotal', 'goodsTotal', 'merchandiseTotal',
-                      'subTotal', 'subtotal', 'itemsPrice', 'itemPriceTotal'
+                      'itemTotalPrice', 'itemTotal', 'itemsTotal', 'goodsTotal',
+                      'merchandiseTotal', 'subTotal', 'subtotal',
+                      'itemsPrice', 'itemPriceTotal'
                     ]);
                     if (pay !== null) { out.payment += pay; out.paymentKnown = true; }
                     if (ship !== null) { out.shipping += ship; out.shippingKnown = true; }
@@ -3902,7 +3924,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
 
             self.logger.info(
                 "乐天市场：购物车金额 state goods=%s operate=%s total=%s "
-                "(itemTotal=%s lineSum=%s shipping=%s payment=%s keys=%s)",
+                "(itemTotal=%s lineSum=%s shipping=%s payment=%s fee=%s "
+                "shippingFeeType=%s keys=%s)",
                 goods_fee,
                 operate_fee,
                 total,
@@ -3910,6 +3933,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 line_sum,
                 shipping,
                 payment,
+                int(info.get("fee") or 0) if info.get("feeKnown") else None,
+                info.get("shippingFeeType") or "",
                 list(dict.fromkeys(info.get("sampleKeys") or []))[:20],
             )
 
@@ -5877,12 +5902,12 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         url = str((product or {}).get("url") or "").strip()
         if got > 0:
             ticket = (
-                "已退款。该店铺当前最多可买 %s 件，订单需要 %s 件，无法按原数量购买。"
+                "该店铺当前最多可买 %s 件，订单需要 %s 件，无法按原数量购买。"
                 "建议按实际可买数量下单，可尝试分多笔下单。"
                 % (got, want)
             )
             user_log = (
-                "该商品店铺当前最多可买 %s 件（订单要 %s 件），无法按原数量下单，已为您删单退款。"
+                "该商品店铺当前最多可买 %s 件（订单要 %s 件），无法按原数量下单。"
                 "建议按实际可买数量下单，或拆成多笔订单。"
                 % (got, want)
             )

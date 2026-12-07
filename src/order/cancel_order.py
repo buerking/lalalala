@@ -18,13 +18,15 @@ BARGAIN_TIMEOUT_CANCEL_REASON = "议价超时未成交"
 SELLER_RESTRICT_CANCEL_REASON = "卖家限制购买用户"
 SELLER_RESTRICT_USER_LOG = "当前卖家拒绝与疯趣日淘JPGOODBUY交易，已为您删单退款。"
 LIMIT_CANCEL_USER_LOG = (
-    "当前商品超出卖家限购或店铺可买件数，无法按原数量购买，已为您删单退款。"
+    "当前商品超出卖家限购或店铺可买件数，无法按原数量购买。"
     "建议按实际可买数量下单，可尝试分多笔下单。"
 )
 LIMIT_CANCEL_TICKET = (
-    "已退款。该商品当前无法按订单数量购买（店铺库存或限购件数不足）。"
+    "该商品当前无法按订单数量购买（店铺库存或限购件数不足）。"
     "建议按实际可买数量下单，可尝试分多笔下单。"
 )
+_REFUND_OK_SUFFIX = "已为您删单退款。"
+_REFUND_FAIL_SUFFIX = "自动删单退款尚未成功，客服将尽快处理。"
 
 
 def _post_with_curl(url: str, body: Dict[str, str], timeout: int = 30) -> Tuple[int, str]:
@@ -172,6 +174,60 @@ def send_cancel_order_simple(
     return False, "请求异常: %s" % result, ""
 
 
+def _strip_refund_claim(text: str) -> str:
+    s = str(text or "").strip()
+    for old in (
+        "已为您删单退款。",
+        "已为您删单退款",
+        "已退款。",
+        "已退款",
+    ):
+        s = s.replace(old, "")
+    return " ".join(s.split()).strip()
+
+
+def _user_log_for_cancel_result(base: str, ok: bool) -> str:
+    """用户可见说明：先写限购/库存事实，再按删单成败补一句，避免失败时仍写「已退款」。"""
+    text = _strip_refund_claim(base)
+    suffix = _REFUND_OK_SUFFIX if ok else _REFUND_FAIL_SUFFIX
+    if not text:
+        return suffix
+    if suffix.rstrip("。") in text:
+        return text
+    return text.rstrip("。") + "。" + suffix
+
+
+def _write_user_order_log(
+    order: Dict[str, Any],
+    config: Dict[str, Any],
+    log_text: str,
+    logger: Any,
+    use_curl: bool,
+) -> None:
+    content = str(log_text or "").strip()
+    if not content:
+        return
+    order_id = str((order or {}).get("order_id") or "未知")
+    try:
+        from src.order.add_order_log import send_add_order_log_simple
+
+        log_ok, log_err, _ = send_add_order_log_simple(
+            order, content, config, use_curl=bool(use_curl)
+        )
+        if logger:
+            if log_ok:
+                logger.info("已写入用户订单日志 order=%s content=%s", order_id, content)
+            else:
+                logger.warning(
+                    "写入订单日志失败 order=%s err=%s",
+                    order_id,
+                    log_err or "",
+                )
+    except Exception as e:
+        if logger:
+            logger.warning("写入订单日志异常 order=%s: %s", order_id, e)
+
+
 def looks_like_purchase_limit(text: str) -> bool:
     blob = str(text or "")
     keys = (
@@ -206,9 +262,9 @@ def auto_cancel_and_notify(
 ) -> bool:
     """
     调用 cancelOrderSimple。
-    成功：写用户可见订单日志（若提供）+ 记录群；
-    ticket_on_success 时再给用户开说明工单（告知已退款，不是程序故障）。
-    失败：工单 + 人工飞书。
+    无论成败都写用户可见订单日志（成功才说已退款，失败则说明客服跟进）。
+    成功：记录群；ticket_on_success 时给用户开说明工单。
+    失败：用户工单（不含接口原文）+ 人工飞书（含接口明细）。
     """
     order_id = str((order or {}).get("order_id") or "未知")
     user_id = (order or {}).get("user_id")
@@ -222,39 +278,22 @@ def auto_cancel_and_notify(
         )
     except Exception as e:
         ok, err, raw = False, "调用异常: %s" % e, ""
+    base_log = str(user_log or "").strip() or str(msgs[0] if msgs else reason).strip()
+    log_text = _user_log_for_cancel_result(base_log, ok)
+    ticket_base = str(msgs[0] if msgs else "").strip() or base_log
+    ticket_text = _user_log_for_cancel_result(ticket_base, ok)
+    _write_user_order_log(order, config, log_text, logger, bool(use_curl))
     if ok:
         if logger:
             logger.info("售罄/限购已自动删单退款 order=%s reason=%s", order_id, reason)
-        log_text = str(user_log or "").strip()
-        if log_text:
-            try:
-                from src.order.add_order_log import send_add_order_log_simple
-
-                log_ok, log_err, _ = send_add_order_log_simple(
-                    order, log_text, config, use_curl=bool(use_curl)
-                )
-                if logger:
-                    if log_ok:
-                        logger.info(
-                            "已写入用户订单日志 order=%s content=%s",
-                            order_id,
-                            log_text,
-                        )
-                    else:
-                        logger.warning(
-                            "删单成功但写入订单日志失败 order=%s err=%s",
-                            order_id,
-                            log_err or "",
-                        )
-            except Exception as e:
-                if logger:
-                    logger.warning("写入订单日志异常 order=%s: %s", order_id, e)
         record_msgs = list(msgs) + ["已调用 cancelOrderSimple 自动删单退款"]
         if log_text:
             record_msgs.append(log_text)
         if ticket_on_success and ticket_creator is not None:
             try:
-                ticket_creator.create_ticket(order_id, record_msgs, user_id=user_id)
+                ticket_creator.create_ticket(
+                    order_id, [ticket_text], user_id=user_id
+                )
             except Exception as e:
                 if logger:
                     logger.error("删单成功但创建说明工单失败: %s", e)
@@ -277,8 +316,9 @@ def auto_cancel_and_notify(
         logger.warning("自动删单失败，仍通知人工 order=%s err=%s", order_id, err)
     extra = (human_reason or "自动删单失败，请人工处理。")
     if ticket_creator is not None:
+        extra = extra.rstrip("。") + "，已创建工单。"
         try:
-            ticket_creator.create_ticket(order_id, fail_msgs, user_id=user_id)
+            ticket_creator.create_ticket(order_id, [ticket_text], user_id=user_id)
         except Exception as e:
             if logger:
                 logger.error("创建工单失败: %s", e)
