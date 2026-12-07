@@ -2504,23 +2504,96 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                             capped,
                         )
                     apply_qty = capped
+                # React 受控 <select>：优先 native setter，避免 Selenium 点开下拉却不提交。
+                # JS 失败再退回 Selenium Select，兼容非 React 旧店。
+                ok = False
                 try:
-                    select.select_by_value(str(apply_qty))
+                    ok = bool(
+                        driver.execute_script(
+                            """
+                            const el = arguments[0];
+                            const want = String(arguments[1]);
+                            if (!el || !el.options) return false;
+                            let chosen = null;
+                            for (let i = 0; i < el.options.length; i++) {
+                                const raw = String(
+                                    el.options[i].value || el.options[i].text || ''
+                                ).trim();
+                                const n = parseInt(raw.replace(/\\+$/, ''), 10);
+                                if (n === Number(want) || raw === want) {
+                                    chosen = el.options[i].value;
+                                    break;
+                                }
+                            }
+                            if (chosen == null || chosen === '') return false;
+                            const proto = window.HTMLSelectElement
+                                ? window.HTMLSelectElement.prototype
+                                : null;
+                            const desc = proto
+                                ? Object.getOwnPropertyDescriptor(proto, 'value')
+                                : null;
+                            el.focus();
+                            if (desc && desc.set) {
+                                desc.set.call(el, chosen);
+                            } else {
+                                el.value = chosen;
+                            }
+                            for (let i = 0; i < el.options.length; i++) {
+                                el.options[i].selected = (
+                                    el.options[i].value === chosen
+                                );
+                            }
+                            el.dispatchEvent(new Event('input', { bubbles: true }));
+                            el.dispatchEvent(new Event('change', { bubbles: true }));
+                            el.blur();
+                            const now = String(el.value || '').replace(/\\+$/, '');
+                            const wantN = String(want).replace(/\\+$/, '');
+                            const chosenN = String(chosen).replace(/\\+$/, '');
+                            return now === wantN || now === chosenN;
+                            """,
+                            el,
+                            str(apply_qty),
+                        )
+                    )
                 except Exception:
+                    ok = False
+                if not ok:
                     matched = False
-                    for option in select.options:
-                        raw = (option.get_attribute("value") or option.text or "").strip()
-                        if re.fullmatch(r"\d+\+?", raw) and int(raw.rstrip("+")) == apply_qty:
-                            select.select_by_value(option.get_attribute("value"))
-                            matched = True
-                            break
+                    try:
+                        select.select_by_value(str(apply_qty))
+                        matched = True
+                    except Exception:
+                        for option in select.options:
+                            raw = (
+                                option.get_attribute("value") or option.text or ""
+                            ).strip()
+                            if (
+                                re.fullmatch(r"\d+\+?", raw)
+                                and int(raw.rstrip("+")) == apply_qty
+                            ):
+                                try:
+                                    select.select_by_value(
+                                        option.get_attribute("value")
+                                    )
+                                    matched = True
+                                except Exception:
+                                    matched = False
+                                break
                     if not matched:
+                        self._close_open_native_select(driver)
                         return False
-                driver.execute_script(
-                    "arguments[0].dispatchEvent(new Event('input', {bubbles:true}));"
-                    "arguments[0].dispatchEvent(new Event('change', {bubbles:true}));",
-                    el,
-                )
+                    try:
+                        driver.execute_script(
+                            "arguments[0].dispatchEvent("
+                            "new Event('input', {bubbles:true}));"
+                            "arguments[0].dispatchEvent("
+                            "new Event('change', {bubbles:true}));",
+                            el,
+                        )
+                    except Exception:
+                        pass
+                    # Selenium Select 会点开原生下拉；JS 路径不会，不能无故 ESC。
+                    self._close_open_native_select(driver)
             else:
                 # React 受控组件：必须走 HTMLInputElement.prototype.value setter + InputEvent
                 ok = driver.execute_script(
@@ -2810,6 +2883,21 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 except Exception:
                     continue
         return None
+
+    def _close_open_native_select(self, driver) -> None:
+        """关掉未选完的原生下拉，避免购物车页停在数量列表展开。"""
+        try:
+            driver.execute_script(
+                "if (document.activeElement) document.activeElement.blur();"
+            )
+        except Exception:
+            pass
+        try:
+            from selenium.webdriver.common.keys import Keys
+
+            driver.find_element(By.TAG_NAME, "body").send_keys(Keys.ESCAPE)
+        except Exception:
+            pass
 
     def _wait_cart_update_settled(self, driver, timeout: float = 12.0) -> None:
         """购物车改数量后会暂时禁用「購入手続き」，等其恢复再核验。"""
@@ -3337,6 +3425,11 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
 
     def _confirm_sku_modal_if_needed(self, driver) -> None:
         """仅在真正 dialog/aria-modal 容器内确认；加购成功文案出现则立即返回。"""
+        try:
+            if self._is_on_cart_page(driver):
+                return
+        except Exception:
+            pass
         wait_sec = float(self.ri_cfg.get("sku_modal_wait_seconds", 2))
         selectors = [
             'div[role="dialog"] button[aria-label="購入手続きへ"]',
@@ -5168,9 +5261,11 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         self._qty_stall_count = 0
 
         # 1) 详情页尝试设数量后加购（固定 → 浮动）
-        # 任一路径只要点过加购，即使数量不够也走 reconcile（购物车改数 / 逐件补加）
+        # 点过加购后只走 reconcile（购物车改数 / 逐件补加），不再用全量 qty 点第二次加购。
         any_clicked = False
         for prefer_fixed in (True, False):
+            if any_clicked:
+                break
             label = "固定区域" if prefer_fixed else "浮动区域"
             try:
                 prepared_url = self._prepare_product_page(
