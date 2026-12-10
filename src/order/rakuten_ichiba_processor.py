@@ -3139,6 +3139,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 "かごに追加",
                 "カートに入れる",
                 "カートに追加",
+                "予約する",
             )
         )
 
@@ -3321,6 +3322,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 *bic_fixed,
                 '#AddToCartPurchaseButtonFixed button[aria-label="かごに追加"]',
                 '[irc="AddToCartPurchaseButtonFixed"] button[aria-label="かごに追加"]',
+                '#AddToCartPurchaseButtonFixed button[aria-label="予約する"]',
+                '[irc="AddToCartPurchaseButtonFixed"] button[aria-label="予約する"]',
                 '#AddToCartPurchaseButtonFixed button[aria-label*="購入手続き"]',
                 '[irc="AddToCartPurchaseButtonFixed"] button[aria-label*="購入手続き"]',
                 '#AddToCartPurchaseButtonFixed button',
@@ -3332,6 +3335,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 *bic_float,
                 '[irc="AddToCartPurchaseButtonFloating"] button[aria-label="かごに追加"]',
                 '#floatingCartContainer button[aria-label="かごに追加"]',
+                '[irc="AddToCartPurchaseButtonFloating"] button[aria-label="予約する"]',
+                '#floatingCartContainer button[aria-label="予約する"]',
                 '[irc="AddToCartPurchaseButtonFloating"] button[aria-label*="購入手続き"]',
                 '#floatingCartContainer button[aria-label*="購入手続き"]',
                 '[irc="AddToCartPurchaseButtonFloating"] button',
@@ -3363,7 +3368,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                         "addToCartFloatingPcButton",
                     ) or self._is_cart_add_label(label):
                         return el
-                    if css.endswith('aria-label="かごに追加"]'):
+                    if css.endswith('aria-label="かごに追加"]') or css.endswith(
+                        'aria-label="予約する"]'
+                    ):
                         return el
                     if self._is_purchase_as_add_label(label) and purchase_btn is None:
                         purchase_btn = el
@@ -3376,8 +3383,10 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             "//div[contains(@class,'c-btn--cartAdd') and not(contains(@class,'goShop'))]"
             "//button[contains(normalize-space(.), 'かごに追加')]",
             "//button[@aria-label='かごに追加']",
+            "//button[@aria-label='予約する']",
             "//button[contains(normalize-space(.), '商品をかごに追加')]",
             "//button[contains(normalize-space(.), 'かごに追加')]",
+            "//button[normalize-space(.)='予約する']",
             "//button[contains(normalize-space(.), 'カートに入れる')]",
             "//button[contains(normalize-space(.), 'カートに追加')]",
             "//a[contains(normalize-space(.), 'かごに追加')]",
@@ -3462,18 +3471,21 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
     def _click_add_to_cart_once(self, driver, prefer_fixed: bool) -> None:
         btn = self._find_add_to_cart_button(driver, prefer_fixed=prefer_fixed)
         if btn is None:
-            raise RuntimeError("未找到可点击的加购按钮（かごに追加 / 購入手続きへ）")
+            raise RuntimeError("未找到可点击的加购按钮（かごに追加 / 予約する / 購入手続きへ）")
         label = self._button_label(btn)
         eid = ""
         try:
             eid = (btn.get_attribute("id") or "").strip()
         except Exception:
             eid = ""
-        action = (
-            "購入手続きへ(加购)"
-            if self._is_purchase_as_add_label(label)
-            else ("商品をかごに追加" if "商品をかごに追加" in label else "かごに追加")
-        )
+        if self._is_purchase_as_add_label(label):
+            action = "購入手続きへ(加购)"
+        elif "予約する" in label:
+            action = "予約する(加购)"
+        elif "商品をかごに追加" in label:
+            action = "商品をかごに追加"
+        else:
+            action = "かごに追加"
         if eid:
             self.logger.info("乐天市场：点击 %s id=%s", action, eid)
         else:
@@ -5136,7 +5148,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                   '#purchaseProcedureMainPcButton',
                   '[irc="AddToCartPurchaseButtonFixed"] button',
                   '[irc="AddToCartPurchaseButtonFloating"] button',
-                  'button[aria-label*="かご"]', 'button[aria-label*="購入手続き"]'
+                  'button[aria-label*="かご"]', 'button[aria-label*="購入手続き"]',
+                  'button[aria-label="予約する"]'
                 ];
                 var seen = {};
                 btnSel.forEach(function(sel) {
@@ -5169,7 +5182,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 var body = '';
                 try { body = (document.body && document.body.innerText) || ''; } catch (e) {}
                 var compact = body.replace(/[ \t]+\n/g, '\n').replace(/\n{3,}/g, '\n\n');
-                ['かごに追加', '購入手続きへ', '売り切れ', '在庫なし', 'カートに商品がありません',
+                ['かごに追加', '購入手続きへ', '予約する', '売り切れ', '在庫なし', 'カートに商品がありません',
                  'ログイン', 'この商品は購入できません', 'お取り扱いできません',
                  '在庫切れ', '予約商品', 'カートに入れる', '買い物かごに入れる'].forEach(function(m) {
                   if (body.indexOf(m) >= 0) out.markers.push(m);
@@ -5307,7 +5320,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                     product_url = prepared_url
                     product_key = stamped_key
                 self.logger.info(
-                    "乐天市场：尝试主加购方式：%s（かごに追加 / 購入手続きへ）",
+                    "乐天市场：尝试主加购方式：%s（かごに追加 / 予約する / 購入手続きへ）",
                     label,
                 )
                 self._click_add_and_confirm(driver, prefer_fixed, target_qty)

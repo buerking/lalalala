@@ -1713,12 +1713,27 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                     continue
         return None
 
+    def _is_ichiba_step_cart(self, driver) -> bool:
+        """市场统一购物车 cart.step.rakuten.co.jp，不是书店 /bs/Cart。"""
+        try:
+            url = (driver.current_url or "").lower()
+        except Exception:
+            return False
+        return "cart.step.rakuten.co.jp" in url
+
     def _is_books_cart_page(self, driver) -> bool:
         try:
             url = (driver.current_url or "").lower()
         except Exception:
             return False
-        return "/bs/cart" in url or url.rstrip("/").endswith("/cart")
+        if self._is_ichiba_step_cart(driver):
+            return False
+        if "/bs/cart" in url:
+            return True
+        host_ok = (
+            "books.step.rakuten.co.jp" in url or "books.rakuten.co.jp" in url
+        )
+        return bool(host_ok and "cart" in url)
 
     def _is_books_site_home(self, driver) -> bool:
         try:
@@ -1765,6 +1780,21 @@ class RakutenBooksOrderProcessor(LoggerMixin):
 
     def _click_books_go_checkout(self, driver) -> None:
         if self._is_books_confirm_page(driver):
+            return
+        if self._is_ichiba_step_cart(driver):
+            self.logger.warning(
+                "乐天书店：结算停在市场购物车，改点「購入手続き」 URL=%s",
+                getattr(driver, "current_url", "") or "",
+            )
+            self._random_pre_click_wait("市场购物车購入手続き")
+            ck = WebDriverWait(driver, 15).until(
+                EC.element_to_be_clickable(
+                    (By.CSS_SELECTOR, 'button[aria-label="購入手続き"]')
+                )
+            )
+            driver.execute_script("arguments[0].click();", ck)
+            time.sleep(float(self.rb_cfg.get("wait_after_checkout_seconds", 4)))
+            self._ensure_session_after_action(wait_seconds=8.0)
             return
         checkout_sel = (self.rb_cfg.get("checkout_button_css") or "button#js-cartBtn").strip()
         self._random_pre_click_wait("ご購入手続き")
@@ -1821,11 +1851,20 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                     self.logger.info("乐天书店：已进入注文確認页")
                 return
 
-            if self._is_books_cart_page(driver) or self._is_books_site_home(driver):
+            if (
+                self._is_books_cart_page(driver)
+                or self._is_books_site_home(driver)
+                or self._is_ichiba_step_cart(driver)
+            ):
                 n = int(getattr(self, "_checkout_reenter_after_login", 0) or 0)
                 if n < 2:
                     self._checkout_reenter_after_login = n + 1
-                    where = "首页" if self._is_books_site_home(driver) else "购物车"
+                    if self._is_books_site_home(driver):
+                        where = "首页"
+                    elif self._is_ichiba_step_cart(driver):
+                        where = "市场购物车"
+                    else:
+                        where = "购物车"
                     self.logger.warning(
                         "乐天书店：登录后落在%s，重新走ご購入手続き（%s/2） URL=%s",
                         where,
