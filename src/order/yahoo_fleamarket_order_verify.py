@@ -2,12 +2,14 @@
 """
 雅虎闲置：支付后未进入完成页时的二次核验（伪 3DS / 页面卡住）。
 
-通过商品 ID 拼接订单详情 URL 重新打开页面，若与「已成交」页面特征一致，则视为拍下成功，
-供主流程继续走 addNo / 截图 / updateGoods 等逻辑，避免主流程臃肿。
+完成页超时会打开 /order/done、/order 看页面是否已成交。
+addNo 前再打开 /item/<id>/trade/buyer 做保险：出现
+「未購入商品の取引をすることはできません」则禁止回调，避免未购买被标成已购买。
 """
 
 from __future__ import annotations
 
+import json
 import re
 import time
 from typing import Any, Callable, Dict, List, Optional, Tuple
@@ -100,6 +102,31 @@ _PURCHASE_FAILED_MARKERS = (
     "お支払い情報をご確認ください",
 )
 
+# 买家交易页 /item/<id>/trade/buyer：未买到会明确报错，比 /order/done 更可靠。
+# 未购买：未購入商品の取引をすることはできません（API 2109-01-0115 / 403）
+# 已购买：出品者の発送をお待ちください / tradeBuyer.order.isPaymentCompleted
+_TRADE_NOT_PURCHASED_TEXT = "未購入商品の取引をすることはできません"
+_TRADE_NOT_PURCHASED_CODES = ("2109-01-0115", "spbfe-2109-01-0115")
+_TRADE_PURCHASED_MARKERS = (
+    "出品者の発送をお待ちください",
+    "支払い明細を見る",
+    "WAIT_FOR_SELLER_SHIP",
+)
+_TRADE_PAID_PROGRESSES = (
+    "WAIT_FOR_SELLER_SHIP",
+    "WAIT_FOR_SHIP",
+    "SHIPPED",
+    "IN_DELIVERY",
+    "WAIT_FOR_RECEIVE",
+    "WAIT_FOR_RATING",
+    "COMPLETED",
+    "TRADE_COMPLETED",
+)
+_NEXT_DATA_RE = re.compile(
+    r'<script[^>]*id=["\']__NEXT_DATA__["\'][^>]*>(.*?)</script>',
+    re.DOTALL | re.IGNORECASE,
+)
+
 
 def html_suggests_purchase_failed(html: str) -> str:
     """页面 HTML 是否为支付失败弹窗；命中则返回匹配文案，否则空串。"""
@@ -108,6 +135,212 @@ def html_suggests_purchase_failed(html: str) -> str:
         if m in src:
             return m
     return ""
+
+
+def _flea_hosts(current_url: str = "") -> List[str]:
+    cur = (current_url or "").lower()
+    if "paypayfleamarket-sec" in cur:
+        return [
+            "https://paypayfleamarket-sec.yahoo.co.jp",
+            "https://paypayfleamarket.yahoo.co.jp",
+        ]
+    return [
+        "https://paypayfleamarket.yahoo.co.jp",
+        "https://paypayfleamarket-sec.yahoo.co.jp",
+    ]
+
+
+def build_trade_buyer_urls(item_id: str, current_url: str = "") -> List[str]:
+    iid = (item_id or "").strip()
+    if not iid:
+        return []
+    return ["%s/item/%s/trade/buyer" % (h, iid) for h in _flea_hosts(current_url)]
+
+
+def _parse_next_data(html: str) -> Optional[dict]:
+    m = _NEXT_DATA_RE.search(html or "")
+    if not m:
+        return None
+    try:
+        data = json.loads(m.group(1))
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+def _trade_state(next_data: Optional[dict]) -> dict:
+    if not isinstance(next_data, dict):
+        return {}
+    props = next_data.get("props")
+    if not isinstance(props, dict):
+        return {}
+    initial = props.get("initialState")
+    if not isinstance(initial, dict):
+        return {}
+    trade_state = initial.get("tradeState")
+    if not isinstance(trade_state, dict):
+        return {}
+    trade = trade_state.get("trade")
+    return trade if isinstance(trade, dict) else {}
+
+
+def _trade_error_is_not_purchased(err: Any) -> bool:
+    if not isinstance(err, dict):
+        return False
+    code = str(err.get("code") or "") + " " + str(err.get("codeV2") or "")
+    if any(c in code for c in _TRADE_NOT_PURCHASED_CODES):
+        return True
+    msg = str(err.get("message") or "")
+    return _TRADE_NOT_PURCHASED_TEXT in msg
+
+
+def classify_trade_buyer_html(
+    html: str, item_id: str, current_url: str = ""
+) -> Tuple[str, str]:
+    """
+    根据买家交易页 HTML 判断是否已购买。
+
+    Returns:
+        (status, reason)  status 为 purchased / not_purchased / unknown
+    """
+    src = html or ""
+    iid = (item_id or "").strip().lower()
+    cur = (current_url or "").lower()
+    url_iid = item_id_from_url(cur).lower()
+    if iid and url_iid and url_iid != iid:
+        return "unknown", "交易页商品ID与订单不符 url_item=%s" % url_iid
+
+    next_data = _parse_next_data(src)
+    page_item = ""
+    if isinstance(next_data, dict):
+        props = next_data.get("props")
+        if isinstance(props, dict):
+            page_props = props.get("pageProps")
+            if isinstance(page_props, dict):
+                page_item = str(page_props.get("itemId") or "").strip().lower()
+            query = next_data.get("query")
+            if not page_item and isinstance(query, dict):
+                page_item = str(query.get("itemId") or "").strip().lower()
+    if iid and page_item and page_item != iid:
+        return "unknown", "交易页 pageProps.itemId 与订单不符"
+
+    trade = _trade_state(next_data)
+    if _trade_error_is_not_purchased(trade.get("error")):
+        return "not_purchased", _TRADE_NOT_PURCHASED_TEXT
+    if _TRADE_NOT_PURCHASED_TEXT in src or any(
+        c in src for c in _TRADE_NOT_PURCHASED_CODES
+    ):
+        return "not_purchased", _TRADE_NOT_PURCHASED_TEXT
+
+    buyer = trade.get("tradeBuyer")
+    if isinstance(buyer, dict):
+        order = buyer.get("order") if isinstance(buyer.get("order"), dict) else {}
+        item = buyer.get("item") if isinstance(buyer.get("item"), dict) else {}
+        buyer_item = str(item.get("id") or "").strip().lower()
+        if iid and buyer_item and buyer_item != iid:
+            return "unknown", "tradeBuyer.item.id 与订单不符"
+        if order.get("isPaymentCompleted") is True:
+            return "purchased", "tradeBuyer.order.isPaymentCompleted"
+        progress = str(order.get("progress") or "").strip()
+        if progress in _TRADE_PAID_PROGRESSES:
+            return "purchased", "tradeBuyer.order.progress=%s" % progress
+
+    if any(m in src for m in _TRADE_PURCHASED_MARKERS):
+        if iid and ("/item/%s/trade/buyer" % iid) in cur:
+            return "purchased", "交易页已购买文案"
+        if "/trade/buyer" in cur:
+            return "purchased", "交易页已购买文案"
+
+    return "unknown", "交易页未能确认已购买"
+
+
+def classify_trade_buyer_page(driver, item_id: str) -> Tuple[str, str]:
+    try:
+        src = driver.page_source or ""
+    except Exception:
+        src = ""
+    try:
+        cur = driver.current_url or ""
+    except Exception:
+        cur = ""
+    return classify_trade_buyer_html(src, item_id, cur)
+
+
+def confirm_purchase_via_trade_buyer(
+    driver,
+    item_id: str,
+    y_cfg: Dict[str, Any],
+    logger: Any,
+) -> Tuple[str, str, str]:
+    """
+    打开 /item/<id>/trade/buyer 作为 addNo 前的保险核验。
+
+    未購入商品の取引をすることはできません → not_purchased，禁止 addNo。
+    已购买文案 / isPaymentCompleted → purchased。
+    打不开或无法判断 → unknown，同样禁止 addNo。
+
+    Returns:
+        (status, reason, last_url)
+    """
+    if not y_cfg.get("trade_buyer_verify", True):
+        return "skipped", "已关闭 trade_buyer_verify", ""
+
+    iid = (item_id or "").strip()
+    if not iid:
+        return "unknown", "无 item_id，无法打开交易页", ""
+
+    wait_sec = float(y_cfg.get("trade_buyer_verify_seconds", 8))
+    last_url = ""
+    last_reason = "交易页未能确认已购买"
+    candidates: List[str] = []
+    try:
+        cur0 = driver.current_url or ""
+    except Exception:
+        cur0 = ""
+    if ("/item/%s/trade/buyer" % iid.lower()) in (cur0 or "").lower():
+        candidates.append(cur0)
+    for u in build_trade_buyer_urls(iid, cur0):
+        if u not in candidates:
+            candidates.append(u)
+
+    for url in candidates:
+        try:
+            already = (driver.current_url or "").lower()
+        except Exception:
+            already = ""
+        if url.lower() not in already:
+            try:
+                logger.info("雅虎闲置：addNo 前打开买家交易页核验 %s", url)
+                BrowserManager.navigate_allow_timeout(driver, url, logger)
+            except Exception as e:
+                logger.warning("打开买家交易页失败 %s: %s", url, e)
+                last_reason = "打开交易页失败: %s" % e
+                continue
+        deadline = time.time() + max(wait_sec, 3.0)
+        status, reason = "unknown", last_reason
+        while time.time() < deadline:
+            status, reason = classify_trade_buyer_page(driver, iid)
+            try:
+                last_url = driver.current_url or url
+            except Exception:
+                last_url = url
+            last_reason = reason
+            if status in ("purchased", "not_purchased"):
+                logger.info(
+                    "雅虎闲置：买家交易页核验 status=%s reason=%s url=%s",
+                    status,
+                    reason,
+                    last_url,
+                )
+                return status, reason, last_url
+            time.sleep(0.5)
+        logger.info(
+            "雅虎闲置：买家交易页暂无明确结果 reason=%s url=%s，尝试下一候选",
+            reason,
+            last_url or url,
+        )
+
+    return "unknown", last_reason, last_url
 
 
 def page_suggests_purchase_failed(driver) -> str:
@@ -262,8 +495,23 @@ def try_recover_after_success_page_timeout(
     if not y_cfg.get("stall_order_detail_verify", True):
         return False, ""
 
+    trade_status, trade_reason, trade_url = confirm_purchase_via_trade_buyer(
+        driver, item_id, y_cfg, logger
+    )
+    if trade_status == "purchased":
+        logger.info("雅虎闲置：二次核验买家交易页已确认成交，URL=%s", trade_url)
+        return True, trade_url
+    if trade_status == "not_purchased":
+        logger.info(
+            "二次核验：买家交易页明确未购买（%s），不视为成交、不调 addNo",
+            trade_reason,
+        )
+        return False, trade_url or ""
+    if trade_status == "skipped":
+        trade_url = ""
+
     sec = float(y_cfg.get("stall_verify_page_load_seconds", 3))
-    last_url = ""
+    last_url = trade_url or ""
     candidates = build_order_detail_candidate_urls(
         item_id, y_cfg, driver.current_url or ""
     )

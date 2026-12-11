@@ -43,6 +43,7 @@ from src.utils.logger import LoggerMixin
 from src.utils.retry import is_network_outage_error
 from src.order.yahoo_network_retry_queue import YahooNetworkRetryQueue
 from src.order.yahoo_fleamarket_order_verify import (
+    confirm_purchase_via_trade_buyer,
     describe_purchase_stall,
     item_id_from_url,
     page_indicates_completed_purchase,
@@ -2556,6 +2557,36 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
                 )
         if wrong:
             return self._fail_wrong_item(order, wrong)
+
+        trade_status, trade_reason, trade_url = confirm_purchase_via_trade_buyer(
+            driver, item_id, self.y_cfg, self.logger
+        )
+        if trade_status not in ("purchased", "skipped"):
+            fail = (
+                "雅虎闲置：买家交易页未确认已购买，未调用 addNoCallbackSimple。"
+                " %s" % (trade_reason or "未知")
+            )
+            self.logger.error("%s order=%s item=%s url=%s", fail, order_id, item_id, trade_url)
+            try:
+                self.feishu_notifier.notify_order_issue(
+                    str(order_id),
+                    [
+                        fail,
+                        "核验URL: %s" % (trade_url or "/item/%s/trade/buyer" % item_id),
+                    ],
+                    user_id=order.get("user_id"),
+                    extra="出现「未購入商品の取引をすることはできません」或交易页无法确认时，"
+                    "禁止把未购买当成已购买。请人工核对购买履历。本单未按成功回调，调度继续。",
+                )
+            except Exception:
+                pass
+            return False, self._make_summary(
+                order,
+                failure_reason=fail,
+                check_cart_requested=True,
+                check_cart_response="ok",
+                runner_pause_requested=False,
+            )
 
         purchase_url = final_url
         purchase_nobs = [{"no": item_id, "url": purchase_url}]
