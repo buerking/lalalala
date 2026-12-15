@@ -48,6 +48,10 @@ from src.utils.browser_errors import format_browser_error
 from src.utils.logger import LoggerMixin
 
 _RB_ID_RE = re.compile(r"/rb/(?P<id>\d+)", re.IGNORECASE)
+_BOOK_MOBILE_ID_RE = re.compile(
+    r"(?:m\.rakuten\.co\.jp/book/i/|/book/i/)(?P<id>\d+)",
+    re.IGNORECASE,
+)
 
 
 def _cfg_text(*vals: Any, default: str = "") -> str:
@@ -296,13 +300,22 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         # 空 resume 不要默认改成购物车：SSO 若已重定向到确认页，再 get Cart 会打回结算前
         if not target:
             try:
-                cur = (self.browser_manager.get_driver().current_url or "").strip()
+                driver = self.browser_manager.get_driver()
+                cur = (driver.current_url or "").strip()
             except Exception:
+                driver = None
                 cur = ""
             target = self._sanitize_books_resume_url(cur)
             try:
-                if (not target) and self._is_books_site_home(
-                    self.browser_manager.get_driver()
+                if not target and driver is not None and self._is_books_site_home(driver):
+                    target = self._books_cart_url()
+                # 已在登录页：冻壳换 SSO 必须回书店 Cart。
+                # 转交单 adapter 仍是 rakuten，默认 _site_home_url 会落到 cart.step。
+                if (
+                    not target
+                    and driver is not None
+                    and self.session_guard
+                    and self.session_guard.is_login_page(driver)
                 ):
                     target = self._books_cart_url()
             except Exception:
@@ -591,6 +604,73 @@ class RakutenBooksOrderProcessor(LoggerMixin):
 
     def _book_cart_key(self, url: str) -> str:
         return extract_rakuten_book_id(str(url or "").strip()) or ""
+
+    @staticmethod
+    def _book_line_alias_keys(url: str, goods_no: str = "") -> List[str]:
+        """同一 SKU 的书号别名：/rb/{id}、item.../book/{id}、m.../i/{id}、GoodsNo book:{itemId}。"""
+        keys: List[str] = []
+        raw = str(url or "").strip()
+        bid = extract_rakuten_book_id(raw)
+        if bid:
+            keys.append(bid)
+        gno = str(goods_no or "").strip()
+        if gno:
+            keys.append(gno)
+            if ":" in gno:
+                tail = gno.split(":", 1)[-1].strip()
+                if tail.isdigit():
+                    keys.append(tail)
+                    keys.append("book:%s" % tail)
+        blob = raw
+        try:
+            from urllib.parse import unquote
+
+            blob = "%s %s" % (raw, unquote(raw))
+        except Exception:
+            pass
+        for m in _BOOK_MOBILE_ID_RE.finditer(blob):
+            mid = m.group("id")
+            keys.append(mid)
+            keys.append("book:%s" % mid)
+        seen = set()
+        out: List[str] = []
+        for k in keys:
+            if k and k not in seen:
+                seen.add(k)
+                out.append(k)
+        return out
+
+    def _book_alias_to_canonical(
+        self, products: List[Dict[str, Any]]
+    ) -> Dict[str, str]:
+        mapping: Dict[str, str] = {}
+        for product in products or []:
+            lines = list(product.get("_source_lines") or [product])
+            for line in lines:
+                url = str(line.get("url") or product.get("url") or "")
+                canon = self._book_cart_key(url)
+                if not canon:
+                    continue
+                _, gno = self._api_goods_id_and_no(line)
+                for key in self._book_line_alias_keys(url, gno):
+                    mapping[key] = canon
+        return mapping
+
+    @staticmethod
+    def _normalize_qty_map_keys(
+        qty: Dict[str, int], alias_to_canon: Dict[str, str]
+    ) -> Dict[str, int]:
+        out: Dict[str, int] = {}
+        for key, val in (qty or {}).items():
+            ck = alias_to_canon.get(str(key or "").strip()) or str(key or "").strip()
+            if not ck:
+                continue
+            try:
+                n = int(val or 0)
+            except Exception:
+                n = 0
+            out[ck] = int(out.get(ck) or 0) + n
+        return out
 
     def _merge_duplicate_book_products(
         self, products: List[Dict[str, Any]]
@@ -1783,19 +1863,13 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             return
         if self._is_ichiba_step_cart(driver):
             self.logger.warning(
-                "乐天书店：结算停在市场购物车，改点「購入手続き」 URL=%s",
+                "乐天书店：结算停在市场购物车，改开书店 Cart 再点ご購入手続き URL=%s",
                 getattr(driver, "current_url", "") or "",
             )
-            self._random_pre_click_wait("市场购物车購入手続き")
-            ck = WebDriverWait(driver, 15).until(
-                EC.element_to_be_clickable(
-                    (By.CSS_SELECTOR, 'button[aria-label="購入手続き"]')
-                )
-            )
-            driver.execute_script("arguments[0].click();", ck)
-            time.sleep(float(self.rb_cfg.get("wait_after_checkout_seconds", 4)))
-            self._ensure_session_after_action(wait_seconds=8.0)
-            return
+            self._navigate(driver, self._books_cart_url().split("#")[0])
+            time.sleep(float(self.rb_cfg.get("wait_after_cart_load_seconds", 2)))
+            if self._is_books_confirm_page(driver):
+                return
         checkout_sel = (self.rb_cfg.get("checkout_button_css") or "button#js-cartBtn").strip()
         self._random_pre_click_wait("ご購入手続き")
         ck = WebDriverWait(driver, 25).until(
@@ -1871,13 +1945,19 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                         n + 1,
                         getattr(driver, "current_url", ""),
                     )
-                    if self._is_books_site_home(driver):
+                    if self._is_books_site_home(driver) or self._is_ichiba_step_cart(
+                        driver
+                    ):
                         self._navigate(driver, self._books_cart_url().split("#")[0])
                         time.sleep(
                             float(self.rb_cfg.get("wait_after_cart_load_seconds", 2))
                         )
                     self._click_books_go_checkout(driver)
                     continue
+                raise RuntimeError(
+                    "未能进入乐天书店注文確認页（登录后仍停在购物车），URL=%s"
+                    % (getattr(driver, "current_url", "") or "")
+                )
             next_btn = None
             # 优先：文案为「次へ」/进入确认；勿点「買い物かごに戻る」等返回按钮
             xpaths = (
@@ -1919,10 +1999,15 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                     break
 
             if next_btn is None:
+                url = getattr(driver, "current_url", "") or ""
                 self.logger.warning(
                     "乐天书店：未在注文確認页且未找到「次へ」类按钮（URL=%s）",
-                    getattr(driver, "current_url", ""),
+                    url,
                 )
+                if self._is_ichiba_step_cart(driver) or self._is_books_cart_page(driver):
+                    raise RuntimeError(
+                        "未能进入乐天书店注文確認页（仍停在购物车），URL=%s" % url
+                    )
                 return
 
             try:
@@ -2499,6 +2584,21 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                 pass
             return False, self._make_summary(order, failure_reason=msg)
 
+        if not self._is_books_confirm_page(driver):
+            url = getattr(driver, "current_url", "") or ""
+            msg = "进入注文確認失败：当前不在注文内容の確認页 URL=%s" % url
+            self.logger.error("乐天书店：%s order=%s", msg, order_id)
+            try:
+                self.feishu_notifier.notify_order_issue(
+                    str(order_id),
+                    [msg],
+                    user_id=order.get("user_id"),
+                    extra="乐天书店：购物车后未到达注文内容の確認页。",
+                )
+            except Exception:
+                pass
+            return False, self._make_summary(order, failure_reason=msg)
+
         goods_list: List[Dict[str, Any]] = []
         total = goods_fee = operate_fee = 0
         try:
@@ -2527,10 +2627,17 @@ class RakutenBooksOrderProcessor(LoggerMixin):
 
         expected_qty = self._expected_book_quantities(products)
         page_qty = self._confirm_page_book_quantities(goods_list)
+        alias_to_canon = self._book_alias_to_canonical(products)
+        expected_n = self._normalize_qty_map_keys(expected_qty, alias_to_canon)
+        page_n = self._normalize_qty_map_keys(page_qty, alias_to_canon)
         self.logger.info(
-            "乐天书店：确认页数量核对 expected=%s actual=%s", expected_qty, page_qty
+            "乐天书店：确认页数量核对 expected=%s actual=%s canonical expected=%s actual=%s",
+            expected_qty,
+            page_qty,
+            expected_n,
+            page_n,
         )
-        if not self._qty_maps_match(expected_qty, page_qty):
+        if not self._qty_maps_match(expected_n, page_n):
             msg = "确认页数量与订单不符 expected=%s actual=%s" % (
                 expected_qty,
                 page_qty,

@@ -967,8 +967,9 @@ class RakutenSessionGuard(LoggerMixin):
         adapter = str(
             ((self.config or {}).get("_site") or {}).get("adapter") or ""
         ).strip()
-        if adapter == "rakuten_books":
-            rb = (self.config or {}).get("rakuten_books") or {}
+        rb = (self.config or {}).get("rakuten_books") or {}
+        # 市场→书店转交时 _site.adapter 仍是 rakuten；冻壳若回 cart.step 会落到空的市场车
+        if adapter == "rakuten_books" or bool(rb.get("handoff_from_ichiba")):
             return (rb.get("cart_url") or "").strip() or (
                 "https://books.step.rakuten.co.jp/rms/mall/book/bs/Cart"
             )

@@ -1384,11 +1384,100 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 continue
         return None
 
+    def _is_ichiba_confirm_page(self, driver) -> bool:
+        """注文確認：SPA 卡片 / 注文確定 / Bic #order_confirm。购物车不算。"""
+        if self._first_displayed(
+            driver,
+            "#confirm-shipping-address-card, #confirm-payment-method-card, "
+            ".commit-order-button, "
+            'button[aria-label="注文を確定する"]',
+        ):
+            return True
+        if self._first_displayed(driver, "#order_confirm"):
+            return True
+        if self._is_bic_shop_step_confirm(driver):
+            return True
+        return False
+
+    def _is_ichiba_mall_cart_page(self, driver) -> bool:
+        """市场购物车 cart.step.../cart（h1 買い物かご + 購入手続き）。确认页同域但不是购物车。"""
+        if self._is_ichiba_confirm_page(driver):
+            return False
+        if self._is_shop_owned_cart_page(driver):
+            return False
+        try:
+            url = (driver.current_url or "").lower()
+        except Exception:
+            url = ""
+        has_go = False
+        try:
+            has_go = bool(list(self._iter_visible_cart_checkout_buttons(driver)))
+        except Exception:
+            has_go = False
+        title = ""
+        try:
+            title = driver.title or ""
+        except Exception:
+            title = ""
+        try:
+            for el in self._find_elements_now(driver, By.CSS_SELECTOR, "h1"):
+                try:
+                    if el.is_displayed():
+                        title += " " + (el.text or "")
+                except Exception:
+                    continue
+        except Exception:
+            pass
+        if has_go and "買い物かご" in title:
+            return True
+        path = ""
+        try:
+            path = (urlparse(url).path or "").lower()
+        except Exception:
+            path = ""
+        return bool(
+            has_go
+            and "cart.step.rakuten.co.jp" in url
+            and path.rstrip("/").endswith("/cart")
+        )
+
+    def _reenter_ichiba_checkout_if_still_on_cart(self, driver) -> None:
+        """
+        購入手続き后若遇 session/upgrade 冻壳，登录适配器会打开购物车换 SSO，
+        页面停在買い物かご。再点一次購入手続き进入注文確認。
+        """
+        max_n = 2
+        for i in range(max_n):
+            try:
+                self._pass_delivery_address_step_if_present(driver)
+            except Exception:
+                pass
+            if self._is_ichiba_confirm_page(driver):
+                if i:
+                    self.logger.info("乐天市场：已重新进入注文確認页")
+                return
+            if not self._is_ichiba_mall_cart_page(driver):
+                return
+            self.logger.warning(
+                "乐天市场：登录后仍在购物车，重新点購入手続き（%s/%s） URL=%s",
+                i + 1,
+                max_n,
+                getattr(driver, "current_url", "") or "",
+            )
+            self._shop_checkout(driver)
+        try:
+            self._pass_delivery_address_step_if_present(driver)
+        except Exception:
+            pass
+
     def _detect_ichiba_confirm_layout(self, driver) -> str:
         """
         spa: cart.step / 楽天24 注文内容の確認（弹窗改地址/卡）
         shop_step: 楽天ビック等独立店 /step/confirm（#order_confirm / #sender_address）
+        cart: 仍停在買い物かご（不能当确认页改地址）
         """
+        if self._is_ichiba_mall_cart_page(driver):
+            return "cart"
         if self._first_displayed(
             driver, "#confirm-shipping-address-card, #confirm-payment-method-card"
         ) or self._first_displayed(driver, ".commit-order-button"):
@@ -1822,6 +1911,10 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         except Exception:
             page_url = ""
         self.logger.info("乐天市场：确认页布局 layout=%s url=%s", layout, page_url)
+        if layout == "cart":
+            raise RuntimeError(
+                "仍在购物车页，未进入注文確認，无法改地址/信用卡 URL=%s" % page_url
+            )
         if layout != "spa":
             self._apply_seller_checkout_non_spa(driver, intent, layout)
             return
@@ -2458,15 +2551,87 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
     def _read_control_quantity(el) -> int:
         """读取数量控件当前值；失败返回 0。"""
         try:
-            tag = (el.tag_name or "").lower()
-            if tag == "select":
-                raw = (el.get_attribute("value") or "").strip()
-            else:
-                raw = (el.get_attribute("value") or "").strip()
+            raw = (el.get_attribute("value") or "").strip()
             m = re.match(r"(\d+)", raw or "")
             return int(m.group(1)) if m else 0
         except Exception:
             return 0
+
+    def _dispatch_react_select_value(self, driver, el, apply_qty: int) -> bool:
+        """
+        给 React 受控 <select> 写入 value 并触发 input/change。
+        购物车改数必须让 Redux/接口收到事件，仅改 DOM selected 会刷新后还原。
+        """
+        try:
+            result = driver.execute_script(
+                """
+                const el = arguments[0];
+                const want = String(arguments[1]);
+                if (!el || !el.options) return false;
+                let chosen = null;
+                for (let i = 0; i < el.options.length; i++) {
+                    const raw = String(
+                        el.options[i].value || el.options[i].text || ''
+                    ).trim();
+                    const n = parseInt(raw.replace(/\\+$/, ''), 10);
+                    if (n === Number(want) || raw === want) {
+                        chosen = el.options[i];
+                        break;
+                    }
+                }
+                if (!chosen) return false;
+                const proto = window.HTMLSelectElement
+                    ? window.HTMLSelectElement.prototype : null;
+                const desc = proto
+                    ? Object.getOwnPropertyDescriptor(proto, 'value') : null;
+                try { el.focus(); } catch (e) {}
+                try {
+                    const tracker = el._valueTracker;
+                    if (tracker && typeof tracker.setValue === 'function') {
+                        tracker.setValue('');
+                    }
+                } catch (e) {}
+                const val = chosen.value;
+                if (desc && desc.set) { desc.set.call(el, val); }
+                else { el.value = val; }
+                for (let i = 0; i < el.options.length; i++) {
+                    el.options[i].selected = (el.options[i] === chosen);
+                }
+                try { el.selectedIndex = chosen.index; } catch (e) {}
+                const opts = { bubbles: true, cancelable: true };
+                try {
+                    el.dispatchEvent(new Event('input', opts));
+                } catch (e) {}
+                try {
+                    if (typeof InputEvent !== 'undefined') {
+                        el.dispatchEvent(new InputEvent('input', Object.assign(
+                            { data: String(val), inputType: 'insertReplacementText' },
+                            opts
+                        )));
+                    }
+                } catch (e) {}
+                try { el.dispatchEvent(new Event('change', opts)); } catch (e) {}
+                try {
+                    chosen.dispatchEvent(new MouseEvent('click', { bubbles: true }));
+                } catch (e) {}
+                return true;
+                """,
+                el,
+                str(apply_qty),
+            )
+            return bool(result)
+        except Exception:
+            return False
+
+    def _poll_control_quantity(self, el, qty: int, timeout: float = 2.5) -> int:
+        deadline = time.time() + max(0.4, float(timeout))
+        last = 0
+        while time.time() < deadline:
+            last = self._read_control_quantity(el)
+            if last == qty:
+                return last
+            time.sleep(0.2)
+        return last
 
     def _apply_quantity_to_control(
         self, driver, el, quantity: int, *, allow_partial: bool = True
@@ -2504,60 +2669,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                             capped,
                         )
                     apply_qty = capped
-                # React 受控 <select>：优先 native setter，避免 Selenium 点开下拉却不提交。
-                # JS 失败再退回 Selenium Select，兼容非 React 旧店。
-                ok = False
-                try:
-                    ok = bool(
-                        driver.execute_script(
-                            """
-                            const el = arguments[0];
-                            const want = String(arguments[1]);
-                            if (!el || !el.options) return false;
-                            let chosen = null;
-                            for (let i = 0; i < el.options.length; i++) {
-                                const raw = String(
-                                    el.options[i].value || el.options[i].text || ''
-                                ).trim();
-                                const n = parseInt(raw.replace(/\\+$/, ''), 10);
-                                if (n === Number(want) || raw === want) {
-                                    chosen = el.options[i].value;
-                                    break;
-                                }
-                            }
-                            if (chosen == null || chosen === '') return false;
-                            const proto = window.HTMLSelectElement
-                                ? window.HTMLSelectElement.prototype
-                                : null;
-                            const desc = proto
-                                ? Object.getOwnPropertyDescriptor(proto, 'value')
-                                : null;
-                            el.focus();
-                            if (desc && desc.set) {
-                                desc.set.call(el, chosen);
-                            } else {
-                                el.value = chosen;
-                            }
-                            for (let i = 0; i < el.options.length; i++) {
-                                el.options[i].selected = (
-                                    el.options[i].value === chosen
-                                );
-                            }
-                            el.dispatchEvent(new Event('input', { bubbles: true }));
-                            el.dispatchEvent(new Event('change', { bubbles: true }));
-                            el.blur();
-                            const now = String(el.value || '').replace(/\\+$/, '');
-                            const wantN = String(want).replace(/\\+$/, '');
-                            const chosenN = String(chosen).replace(/\\+$/, '');
-                            return now === wantN || now === chosenN;
-                            """,
-                            el,
-                            str(apply_qty),
-                        )
-                    )
-                except Exception:
-                    ok = False
-                if not ok:
+                dispatched = self._dispatch_react_select_value(driver, el, apply_qty)
+                actual = self._poll_control_quantity(el, apply_qty, 2.2)
+                if actual != apply_qty:
                     matched = False
                     try:
                         select.select_by_value(str(apply_qty))
@@ -2572,28 +2686,49 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                                 and int(raw.rstrip("+")) == apply_qty
                             ):
                                 try:
-                                    select.select_by_value(
-                                        option.get_attribute("value")
+                                    select.select_by_visible_text(
+                                        (option.text or "").strip() or str(apply_qty)
                                     )
                                     matched = True
                                 except Exception:
-                                    matched = False
+                                    try:
+                                        select.select_by_value(
+                                            option.get_attribute("value")
+                                        )
+                                        matched = True
+                                    except Exception:
+                                        matched = False
                                 break
-                    if not matched:
+                    if matched:
+                        dispatched = True
+                        try:
+                            driver.execute_script(
+                                "arguments[0].dispatchEvent("
+                                "new Event('input', {bubbles:true}));"
+                                "arguments[0].dispatchEvent("
+                                "new Event('change', {bubbles:true}));",
+                                el,
+                            )
+                        except Exception:
+                            pass
+                        self._close_open_native_select(driver)
+                        actual = self._poll_control_quantity(el, apply_qty, 1.6)
+                    elif not dispatched:
                         self._close_open_native_select(driver)
                         return False
-                    try:
-                        driver.execute_script(
-                            "arguments[0].dispatchEvent("
-                            "new Event('input', {bubbles:true}));"
-                            "arguments[0].dispatchEvent("
-                            "new Event('change', {bubbles:true}));",
-                            el,
-                        )
-                    except Exception:
-                        pass
-                    # Selenium Select 会点开原生下拉；JS 路径不会，不能无故 ESC。
-                    self._close_open_native_select(driver)
+                if actual == qty:
+                    return True
+                if allow_partial and actual < qty:
+                    return True
+                # 购物车：控件读回可能被 React 瞬时还原，change 已派发则交给上层刷新核验
+                if dispatched and not allow_partial:
+                    self.logger.info(
+                        "乐天市场：数量 select 已派发 change 目标=%s 读回=%s，交由购物车刷新核验",
+                        qty,
+                        actual,
+                    )
+                    return True
+                return False
             else:
                 # React 受控组件：必须走 HTMLInputElement.prototype.value setter + InputEvent
                 ok = driver.execute_script(
@@ -3063,11 +3198,15 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             qty,
             product_key,
         )
-        if not self._apply_quantity_to_control(
+        applied = self._apply_quantity_to_control(
             driver, el, qty, allow_partial=False
-        ):
+        )
+        if not applied:
             self.logger.warning(
-                "乐天市场：购物车数量 select 写入失败，目标=%s key=%s", qty, product_key
+                "乐天市场：购物车数量 select 写入失败，目标=%s 读回=%s key=%s",
+                qty,
+                self._read_control_quantity(el),
+                product_key,
             )
             return False
 
@@ -4587,7 +4726,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         expected_products: List[Dict[str, Any]],
     ) -> bool:
         """
-        数量兜底：详情页设数量 → 加购 → 购物车改数量 → 逐件补加。
+        数量兜底：购物车改数量优先；仅当购物车下拉盖不住目标件数时才逐件补加。
         任一环节成功且购物车总量匹配即通过。
         """
         self._qty_stall_count = 0
@@ -4595,15 +4734,29 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             return True
 
         current = self._get_cart_quantity_for_key(driver, product_key)
+        cap_info = self._cart_qty_select_info(driver, product_key)
+        opts = cap_info.get("options") or []
+        select_can_hit = bool(
+            cap_info.get("found") and target_qty in opts
+        )
         if current > 0 and current != target_qty:
-            # 不足上调、超量下调（速配 mart 等曾出现补加冲到 5）
-            if self._try_set_quantity_in_cart(driver, product_key, target_qty):
-                if self._cart_contains_expected_products(
-                    driver, expected_products, quick=True
-                ):
-                    return True
+            # 不足上调、超量下调。购物车下拉能覆盖目标时优先改数，避免 10 次详情页往返。
+            set_tries = 3 if select_can_hit else 1
+            for set_i in range(set_tries):
+                if self._try_set_quantity_in_cart(driver, product_key, target_qty):
+                    if self._cart_contains_expected_products(
+                        driver, expected_products, quick=True
+                    ):
+                        return True
+                if set_i + 1 < set_tries:
+                    self.logger.info(
+                        "乐天市场：购物车改数未命中，重试 %s/%s key=%s",
+                        set_i + 2,
+                        set_tries,
+                        product_key,
+                    )
+                    time.sleep(0.7)
             current = self._get_cart_quantity_for_key(driver, product_key)
-            cap_info = self._cart_qty_select_info(driver, product_key)
             cap = cap_info.get("max")
             if (
                 cap is not None
@@ -4619,7 +4772,27 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 self._last_qty_fail_reason = reason
                 return False
 
+        current = self._get_cart_quantity_for_key(driver, product_key)
+        # 下拉已含目标数量：不要回详情页逐件点。详情页常无数量控件，
+        # 每次只 +1，末次还可能与未完成加购叠成 +2（本单 9→11）。
+        skip_piecewise = bool(
+            select_can_hit and current > 0 and current != target_qty
+        )
+        if skip_piecewise:
+            self.logger.info(
+                "乐天市场：购物车下拉可直接改到 %s，跳过逐件补加 key=%s 当前=%s",
+                target_qty,
+                product_key,
+                current,
+            )
+            self._last_qty_fail_reason = (
+                "购物车数量下拉含 %s 但改数未生效（当前=%s）"
+                % (target_qty, current)
+            )
+
         max_attempts = max(2, max(0, target_qty - max(current, 0)) + 3)
+        if skip_piecewise:
+            max_attempts = 0
         for attempt in range(max_attempts):
             current = self._get_cart_quantity_for_key(driver, product_key)
             if self._cart_contains_expected_products(
@@ -4674,7 +4847,34 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             if not clicked:
                 break
             time.sleep(float(self.ri_cfg.get("wait_after_add_click_seconds", 1.2)))
+            self._wait_cart_update_settled(
+                driver,
+                timeout=float(self.ri_cfg.get("wait_after_cart_qty_change_seconds", 8)),
+            )
             new_qty = self._get_cart_quantity_for_key(driver, product_key)
+            if new_qty > target_qty:
+                self.logger.warning(
+                    "乐天市场：补加后超量 prev=%s now=%s 目标=%s，停止补加改下调 key=%s",
+                    current,
+                    new_qty,
+                    target_qty,
+                    product_key,
+                )
+                self._qty_stall_count = 0
+                break
+            if new_qty > current + 1 and new_qty < target_qty:
+                self.logger.warning(
+                    "乐天市场：单次补加跳变 prev=%s now=%s，改走购物车改数 key=%s",
+                    current,
+                    new_qty,
+                    product_key,
+                )
+                if self._try_set_quantity_in_cart(driver, product_key, target_qty):
+                    if self._cart_contains_expected_products(
+                        driver, expected_products, quick=True
+                    ):
+                        return True
+                break
             if new_qty <= current:
                 stall = int(getattr(self, "_qty_stall_count", 0) or 0) + 1
                 self._qty_stall_count = stall
@@ -6714,6 +6914,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
 
         try:
             self._shop_checkout(driver)
+            self._reenter_ichiba_checkout_if_still_on_cart(driver)
         except Exception as e:
             msg = "进入店铺结算失败: %s" % e
             self.logger.error("乐天市场：%s order=%s", msg, order_id)
