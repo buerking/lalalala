@@ -1441,34 +1441,95 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             and path.rstrip("/").endswith("/cart")
         )
 
-    def _reenter_ichiba_checkout_if_still_on_cart(self, driver) -> None:
+    def _ichiba_checkout_stage(self, driver) -> str:
+        """按当前 URL / 页面决定结算走到哪一步。购物车不是确认页。"""
+        if self.session_guard and self.session_guard.is_login_page(driver):
+            return "login"
+        if self._is_ichiba_confirm_page(driver):
+            return "confirm"
+        try:
+            if self._is_delivery_address_step(driver):
+                return "delivery"
+        except Exception:
+            pass
+        if self._is_ichiba_mall_cart_page(driver):
+            return "cart"
+        try:
+            url = (driver.current_url or "").lower()
+        except Exception:
+            url = ""
+        path = ""
+        try:
+            path = (urlparse(url).path or "").lower()
+        except Exception:
+            path = ""
+        if "cart.step.rakuten.co.jp" in url and path.rstrip("/").endswith("/cart"):
+            return "cart"
+        return "other"
+
+    def _resume_ichiba_checkout_by_url(self, driver) -> None:
         """
-        購入手続き后若遇 session/upgrade 冻壳，登录适配器会打开购物车换 SSO，
-        页面停在買い物かご。再点一次購入手続き进入注文確認。
+        登录后预期是注文確認。若 URL 仍是购物车，按页面重新走購入手続き，
+        不要直接去改地址/信用卡。
         """
-        max_n = 2
+        try:
+            max_n = int(self.ri_cfg.get("checkout_url_resume_max", 3) or 3)
+        except (TypeError, ValueError):
+            max_n = 3
+        max_n = max(1, min(max_n, 5))
         for i in range(max_n):
+            stage = self._ichiba_checkout_stage(driver)
+            url = ""
+            try:
+                url = driver.current_url or ""
+            except Exception:
+                url = ""
+            self.logger.info(
+                "乐天市场：结算按 URL 续走 stage=%s（%s/%s） URL=%s",
+                stage,
+                i + 1,
+                max_n,
+                url,
+            )
+            if stage == "confirm":
+                if i:
+                    self.logger.info("乐天市场：已重新进入注文確認页")
+                return
+            if stage == "delivery":
+                self._pass_delivery_address_step_if_present(driver)
+                continue
+            if stage == "login":
+                self._ensure_session_after_action(wait_seconds=8.0)
+                continue
+            if stage == "cart":
+                self.logger.warning(
+                    "乐天市场：登录后仍在购物车，按 URL 重新走購入手続き（%s/%s） URL=%s",
+                    i + 1,
+                    max_n,
+                    url,
+                )
+                self._shop_checkout(driver)
+                continue
             try:
                 self._pass_delivery_address_step_if_present(driver)
             except Exception:
                 pass
             if self._is_ichiba_confirm_page(driver):
-                if i:
-                    self.logger.info("乐天市场：已重新进入注文確認页")
                 return
             if not self._is_ichiba_mall_cart_page(driver):
                 return
-            self.logger.warning(
-                "乐天市场：登录后仍在购物车，重新点購入手続き（%s/%s） URL=%s",
-                i + 1,
-                max_n,
-                getattr(driver, "current_url", "") or "",
+        if self._ichiba_checkout_stage(driver) == "cart":
+            url = ""
+            try:
+                url = driver.current_url or ""
+            except Exception:
+                url = ""
+            raise RuntimeError(
+                "登录后仍停在购物车，未进入注文確認 URL=%s" % url
             )
-            self._shop_checkout(driver)
-        try:
-            self._pass_delivery_address_step_if_present(driver)
-        except Exception:
-            pass
+
+    def _reenter_ichiba_checkout_if_still_on_cart(self, driver) -> None:
+        self._resume_ichiba_checkout_by_url(driver)
 
     def _detect_ichiba_confirm_layout(self, driver) -> str:
         """
