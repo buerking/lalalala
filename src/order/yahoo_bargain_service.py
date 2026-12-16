@@ -3,6 +3,7 @@
 雅虎闲置议价：
 - 每轮定时任务开头盯本地队列（默认 24h 开商品页，之后改商品 API，满 72h 超时并删单退款）
 - 普通拉单结束后拉 getBargainOrderListSimple，提交「価格の相談」
+- 留言发送成功后回写 bargainMessageSentSimple（只改增值服务，不改订单状态）
 - 提交时找不到议价窗口：飞书提醒后改为 API 盯价，不再反复打开商品页
 """
 
@@ -506,7 +507,86 @@ class YahooBargainService(LoggerMixin):
                     "雅虎闲置议价：盯价异常 order=%s: %s", oid, e, exc_info=True
                 )
 
+    def _message_was_sent(self, rec: Dict[str, Any]) -> bool:
+        """网站留言已经发出（或卖家已同意）。未点发送、未找到议价窗口不算。"""
+        flag = rec.get("message_sent")
+        if flag is True:
+            return True
+        if flag is False:
+            return False
+        if str(rec.get("watch_mode") or "").strip().lower() == "api":
+            return False
+        note = str(rec.get("note") or "")
+        if "未点发送" in note or "不支持议价" in note:
+            return False
+        return "已提交" in note or "卖家已同意" in note
+
+    def _ensure_bargain_message_sent_ack(self, rec: Dict[str, Any]) -> None:
+        """
+        留言成功后把「留言议价」增值服务标成已处理。
+        失败不改盯价状态；可重复调用。业务上不可能成功的错误只飞书一次。
+        """
+        if not self._message_was_sent(rec):
+            return
+        ack = rec.get("message_sent_ack")
+        if ack is True or ack == "rejected":
+            return
+        oid = str(rec.get("order_id") or "").strip()
+        if not oid:
+            return
+        from src.order.bargain_message_sent import (
+            is_permanent_bargain_message_sent_error,
+            send_bargain_message_sent_simple,
+        )
+
+        use_curl = (self.config.get("order_api") or {}).get("use_curl_for_order_api", True)
+        ok, detail, _raw = send_bargain_message_sent_simple(
+            oid,
+            self.config,
+            order=record_to_order(rec),
+            use_curl=bool(use_curl),
+        )
+        rec["message_sent"] = True
+        rec["message_sent_ack_at"] = _now_iso()
+        rec["message_sent_ack_detail"] = detail
+        if ok:
+            rec["message_sent_ack"] = True
+            self.store.upsert(rec)
+            self.logger.info(
+                "雅虎闲置议价：留言回写成功 order=%s %s", oid, detail or ""
+            )
+            return
+        permanent = is_permanent_bargain_message_sent_error(detail)
+        if permanent:
+            rec["message_sent_ack"] = "rejected"
+        self.store.upsert(rec)
+        self.logger.warning(
+            "雅虎闲置议价：留言回写未成功 order=%s permanent=%s %s",
+            oid,
+            permanent,
+            detail,
+        )
+        if not permanent and "验签" not in str(detail or ""):
+            return
+        if rec.get("message_sent_ack_alerted"):
+            return
+        rec["message_sent_ack_alerted"] = True
+        self.store.upsert(rec)
+        self._notify(
+            rec,
+            ["议价留言已发送，但增值服务回写失败: %s" % (detail or "未知")],
+            "留言已发给卖家，订单仍是议价中；增值服务请人工确认。",
+        )
+
     def _monitor_one(self, rec: Dict[str, Any]) -> None:
+        try:
+            self._ensure_bargain_message_sent_ack(rec)
+        except Exception as e:
+            self.logger.warning(
+                "雅虎闲置议价：留言回写异常 order=%s: %s",
+                rec.get("order_id"),
+                e,
+            )
         if self._use_page_watch(rec):
             self._monitor_one_page(rec)
         else:
@@ -1192,14 +1272,24 @@ class YahooBargainService(LoggerMixin):
             )
             return
 
+        actually_sent = "未点发送" not in str(msg or "")
         rec["status"] = "watching"
         rec["watch_mode"] = "page"
         rec["bargain_submitted_at"] = _now_iso()
         rec["note"] = "已提交価格の相談 %s円" % bargain_yen
+        rec["message_sent"] = bool(actually_sent)
         self.store.upsert(rec)
         self.logger.info(
-            "雅虎闲置议价：提交完成，进入盯价队列 order=%s item=%s yen=%s",
+            "雅虎闲置议价：提交完成，进入盯价队列 order=%s item=%s yen=%s sent=%s",
             oid,
             item_id,
             bargain_yen,
+            actually_sent,
         )
+        if actually_sent:
+            try:
+                self._ensure_bargain_message_sent_ack(rec)
+            except Exception as e:
+                self.logger.warning(
+                    "雅虎闲置议价：留言回写异常 order=%s: %s", oid, e
+                )
