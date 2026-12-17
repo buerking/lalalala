@@ -159,6 +159,10 @@ class RakutenSessionGuard(LoggerMixin):
         self._max_timeout_recovers = int(login_cfg.get("max_timeout_recovers") or 2)
         self._login_reloads = 0
         self._sso_reissue_count = 0
+        self._shell_kick_reloads = 0
+        self._left_login_without_password = False
+        self._password_submitted = False
+        self._logged_challenger_wait = False
         self._pending_resume_url = ""
 
     @staticmethod
@@ -535,6 +539,10 @@ class RakutenSessionGuard(LoggerMixin):
         self._pending_resume_url = target
         self._login_reloads = 0
         self._sso_reissue_count = 0
+        self._shell_kick_reloads = 0
+        self._left_login_without_password = False
+        self._password_submitted = False
+        self._logged_challenger_wait = False
         self._timeout_recover_count = 0
         # 先刷新：过期 cookie 的登录页不刷新就会一直无密码框 / Next 灰色
         self._hard_reload_login_page(driver, "检测到登录页，先刷新再填密")
@@ -566,6 +574,9 @@ class RakutenSessionGuard(LoggerMixin):
                         e,
                     )
 
+                if ok and self._left_login_without_password and not self._password_submitted:
+                    ok = False
+                    last_err = "密码框未出现就离开了登录页"
                 if ok:
                     self.logger.info(
                         "乐天自动登录成功（第 %s 轮第 %s 次）",
@@ -574,6 +585,16 @@ class RakutenSessionGuard(LoggerMixin):
                     )
                     round_ok = True
                     break
+                if (
+                    self._left_login_without_password
+                    and not self._password_submitted
+                    and not self.is_login_page(driver)
+                ):
+                    self.logger.warning(
+                        "乐天登录未完成：密码未提交已回到业务站，不算登录成功，交给结算重新进入 URL=%s",
+                        (getattr(driver, "current_url", "") or "")[:180],
+                    )
+                    return False
 
                 if self.looks_like_two_factor(driver):
                     raise RakutenLoginError(
@@ -853,6 +874,18 @@ class RakutenSessionGuard(LoggerMixin):
             return True
         return False
 
+    def _shell_kick_after_seconds(self, snap: Dict[str, Any]) -> float:
+        """r10-challenger 的 watchdog 在 15s/30s 才注入密码框。8 秒离开会被当成登录成功。"""
+        if self._snap_session_timeout(snap):
+            return 8.0
+        hosts = self._widget_host_names(snap)
+        challenger = bool(snap.get("challenger")) or any(
+            "challenger" in h for h in hosts
+        )
+        if challenger:
+            return max(32.0, float(self.form_ready_seconds or 28))
+        return 8.0
+
     def _snap_session_timeout(self, snap: Dict[str, Any]) -> bool:
         """红字「This session has timed out… Please try again.」或 #omni-error。"""
         blob = (
@@ -1016,6 +1049,7 @@ class RakutenSessionGuard(LoggerMixin):
         ):
             dest = self._site_home_url()
         self._sso_reissue_count += 1
+        self._left_login_without_password = True
         self.logger.warning(
             "登录冻壳未解开（%s），离开过期 session/upgrade，打开业务站换新 SSO: %s",
             reason,
@@ -1038,7 +1072,10 @@ class RakutenSessionGuard(LoggerMixin):
             return
         snap = self._widget_snapshot(driver)
         self.logger.warning("乐天登录 widget 卡住（%s）snap=%s", reason, snap)
-        if self._login_reloads <= 0:
+        # 入口「先刷新再填密」已经记过 _login_reloads。冻壳后仍要先再刷登录页，
+        # 不要把那一次入口刷新当成已经重开过，否则 8 秒就离开并把回购物车当成登录成功。
+        if self._shell_kick_reloads <= 0:
+            self._shell_kick_reloads += 1
             self._hard_reload_login_page(driver, reason)
             return
         if self._sso_reissue_count <= 0:
@@ -1048,7 +1085,8 @@ class RakutenSessionGuard(LoggerMixin):
 
     def _wait_form_ready(self, driver) -> str:
         """等到能取到 #password_current / 账号框。冻壳则整页刷新，仍无表单则离开过期 SSO。"""
-        deadline = time.time() + max(3.0, self.form_ready_seconds)
+        wait_started = time.time()
+        deadline = wait_started + max(3.0, self.form_ready_seconds)
         last_stage = STAGE_LOGIN_UNKNOWN
         logged_shell = False
         last_miss_log = 0.0
@@ -1093,14 +1131,32 @@ class RakutenSessionGuard(LoggerMixin):
                 last_hosts = hosts
                 stagnant_since = time.time()
             shell_only = self._widget_looks_shell_only(snap)
+            kick_after = self._shell_kick_after_seconds(snap)
+            if shell_only and kicks < 2:
+                # 壳层 body 若一直微变，不能把截止时间无限后推
+                needed = stagnant_since + kick_after + 1.5
+                ceiling = wait_started + (kicks + 1) * (kick_after + 2.0) + 4.0
+                deadline = max(deadline, min(needed, ceiling))
+            if (
+                shell_only
+                and kick_after > 8.0
+                and not self._logged_challenger_wait
+            ):
+                self._logged_challenger_wait = True
+                self.logger.info(
+                    "乐天登录：r10-challenger 壳层先等到 %.0f 秒再重开（密码框常在 15/30 秒后注入）",
+                    kick_after,
+                )
             if (
                 kicks < 2
                 and shell_only
-                and (time.time() - stagnant_since) >= 8.0
+                and (time.time() - stagnant_since) >= kick_after
             ):
                 kicks += 1
                 self._kick_stuck_login_widget(
-                    driver, "密码步壳层超过 8 秒未注入表单（第 %s 次重开）" % kicks
+                    driver,
+                    "密码步壳层超过 %.0f 秒未注入表单（第 %s 次重开）"
+                    % (kick_after, kicks),
                 )
                 logged_shell = False
                 last_body = None
@@ -1148,6 +1204,12 @@ class RakutenSessionGuard(LoggerMixin):
         )
 
         if stage == STAGE_NOT_LOGIN or not self.is_login_page(driver):
+            if self._left_login_without_password and not self._password_submitted:
+                self.logger.warning(
+                    "登录冻壳已离开登录页，密码未提交，不算登录成功 URL=%s",
+                    (getattr(driver, "current_url", "") or "")[:180],
+                )
+                return False
             return True
 
         if stage == STAGE_TWO_FACTOR:
@@ -1167,6 +1229,11 @@ class RakutenSessionGuard(LoggerMixin):
                 stage = self._wait_form_ready(driver)
                 self.logger.info("账号页提交后 stage=%s", stage)
                 if stage == STAGE_NOT_LOGIN or not self.is_login_page(driver):
+                    if self._left_login_without_password and not self._password_submitted:
+                        self.logger.warning(
+                            "账号提交后离开登录页，但密码未提交，不算登录成功"
+                        )
+                        return False
                     return True
 
         password_el = self._find_password_el(driver)
@@ -1230,6 +1297,7 @@ class RakutenSessionGuard(LoggerMixin):
                     self._wait_animating_done(driver)
                     self._fill_input(driver, password_el, self.password)
         self._wait_before_cta(driver)
+        self._password_submitted = True
         self._click_next(driver)
         self._reset_frame(driver)
 
