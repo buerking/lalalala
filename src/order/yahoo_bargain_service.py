@@ -1083,7 +1083,8 @@ class YahooBargainService(LoggerMixin):
             "lost",
             note,
             [
-                "疑似禁售商品，议价单已停止提交、不再重试",
+                "该商品可能为禁运品，需要人工代购确认是否可发送后再处理",
+                "议价单已停止提交、不再重试",
                 "分类：%s" % hit.category,
                 "命中关键词：%s（字段 %s）" % (hit.keyword, hit.field),
                 "文本：%s" % hit.snippet,

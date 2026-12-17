@@ -599,6 +599,7 @@ class SiteRunner:
         from src.order.prohibited_item_guard import (
             is_enabled,
             mark_notified,
+            prohibited_notice_lines,
             split_orders,
             was_notified,
         )
@@ -633,14 +634,9 @@ class SiteRunner:
             try:
                 notifier.notify_order_issue(
                     oid,
-                    [
-                        "疑似禁售商品，已跳过自动下单，请人工确认",
-                        "分类：%s" % hit.category,
-                        "命中关键词：%s（字段 %s）" % (hit.keyword, hit.field),
-                        "文本：%s" % hit.snippet,
-                    ],
+                    prohibited_notice_lines(hit),
                     user_id=order.get("user_id"),
-                    extra="购买前拦截，未点击购买。处理完后台订单后可忽略本条。",
+                    extra="已停止自动下单，尚未付款。确认可发送后再人工处理。",
                 )
                 mark_notified(self.merged_config, oid)
             except Exception as e:

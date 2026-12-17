@@ -27,6 +27,11 @@ from src.order.rakuten_ichiba_seller_rules import (
     load_seller_rules,
 )
 from src.order.added_cart_callback import send_added_cart_callback
+from src.order.prohibited_item_guard import (
+    ProhibitedItemBlocked,
+    match_visible_page,
+    notify_prohibited_stop,
+)
 from src.order.cancel_order import (
     LIMIT_CANCEL_REASON,
     LIMIT_CANCEL_TICKET,
@@ -4715,6 +4720,21 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         )
         return False
 
+    def _raise_if_page_prohibited(self, driver) -> None:
+        hit = match_visible_page(driver, self.config)
+        if hit:
+            raise ProhibitedItemBlocked(hit)
+
+    def _notify_prohibited_and_stop(self, order: Dict[str, Any], hit) -> None:
+        notify_prohibited_stop(
+            self.feishu_notifier,
+            order,
+            hit,
+            self.logger,
+            "乐天市场",
+            self.config,
+        )
+
     def _prepare_product_page(
         self,
         driver,
@@ -4730,6 +4750,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         self._navigate(driver, direct_url)
         time.sleep(float(self.ri_cfg.get("wait_after_pdp_load_seconds", 2)))
         self._dismiss_interruptions(driver)
+        self._raise_if_page_prohibited(driver)
         # 部分店铺（如楽天24エクスプレス）会跳转到子域，记录最终 URL 便于排查
         try:
             final_url = (driver.current_url or "").strip()
@@ -6703,6 +6724,13 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 expected_products = verified_products + [product]
                 self._add_product_to_cart(driver, product, expected_products)
                 verified_products = expected_products
+            except ProhibitedItemBlocked as e:
+                self._notify_prohibited_and_stop(order, e.hit)
+                return False, self._make_summary(
+                    order,
+                    failure_reason=str(e),
+                    runner_pause_requested=False,
+                )
             except RakutenBooksHandoffNeeded as e:
                 # 尚未成功加购任何市场商品时，整单转交书店流程（回调仍用当前订单）
                 if not verified_products:

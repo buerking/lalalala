@@ -29,6 +29,11 @@ from src.notification.feishu_notifier import FeishuNotifier
 from src.notification.ticket_creator import TicketCreator
 from src.order.add_no_callback import format_add_no_feishu_extra, send_add_no_callback
 from src.order.added_cart_callback import send_added_cart_callback
+from src.order.prohibited_item_guard import (
+    ProhibitedItemBlocked,
+    match_visible_page,
+    notify_prohibited_stop,
+)
 from src.order.cancel_order import (
     LIMIT_CANCEL_REASON,
     LIMIT_CANCEL_TICKET,
@@ -1175,6 +1180,21 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             bits.append("buttons=%s" % labels)
         return " ".join(bits)
 
+    def _raise_if_page_prohibited(self, driver) -> None:
+        hit = match_visible_page(driver, self.config)
+        if hit:
+            raise ProhibitedItemBlocked(hit)
+
+    def _notify_prohibited_and_stop(self, order: Dict[str, Any], hit) -> None:
+        notify_prohibited_stop(
+            self.feishu_notifier,
+            order,
+            hit,
+            self.logger,
+            "乐天书店",
+            self.config,
+        )
+
     def _add_product_to_cart(self, driver, product_url: str, quantity: int) -> None:
         target = self._books_pdp_url(product_url)
         if is_kobo_ebook_url(product_url) or is_kobo_ebook_url(target):
@@ -1184,6 +1204,7 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             )
         self._navigate(driver, target)
         time.sleep(float(self.rb_cfg.get("wait_after_pdp_load_seconds", 2)))
+        self._raise_if_page_prohibited(driver)
         landed = ""
         try:
             landed = str(driver.current_url or "").strip()
@@ -2446,6 +2467,9 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                     purl,
                 )
                 self._add_product_to_cart(driver, purl, group_qty)
+            except ProhibitedItemBlocked as e:
+                self._notify_prohibited_and_stop(order, e.hit)
+                return False, self._make_summary(order, failure_reason=str(e))
             except RakutenIchibaHandoffNeeded as e:
                 return self._handoff_to_ichiba_processor(
                     order, raw_products, e.url, purl

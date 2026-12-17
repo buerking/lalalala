@@ -8,6 +8,7 @@
 
 from __future__ import annotations
 
+import html
 import json
 import os
 import re
@@ -15,7 +16,7 @@ import threading
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import urlparse, unquote
+from urllib.parse import parse_qs, unquote, urlparse
 
 # 先从文本里挖掉这些，再匹配，减少「醤油」「ハイライター」误伤。
 _DEFAULT_EXCLUDES = (
@@ -150,6 +151,8 @@ _DEFAULT_CATEGORIES: Dict[str, Tuple[str, ...]] = {
         "アルコール",
         "日本酒",
         "酒",
+        # 拉单没有日文标题时，店铺/货号常是罗马字（sakematured）
+        "sake",
     ),
     "打火机": (
         "zippo",
@@ -309,6 +312,22 @@ def _excludes(config: Optional[Dict[str, Any]]) -> Tuple[str, ...]:
     return tuple(merged)
 
 
+def unwrap_rakuten_item_url(url: str) -> str:
+    """联盟链接 hb.afl.rakuten.co.jp 的 pc= 才是商品直链。"""
+    raw = html.unescape((url or "").strip())
+    try:
+        parsed = urlparse(raw)
+        host = (parsed.netloc or "").lower()
+        if host == "hb.afl.rakuten.co.jp" or host.endswith(".afl.rakuten.co.jp"):
+            pc = (parse_qs(parsed.query).get("pc") or [""])[0].strip()
+            pc = html.unescape(unquote(pc)).strip()
+            if pc.startswith(("http://", "https://")):
+                return pc.split("#")[0]
+    except Exception:
+        pass
+    return raw.split("#")[0]
+
+
 def _rakuten_shop_slug(url: str) -> str:
     try:
         path = unquote(urlparse(url).path or "")
@@ -323,7 +342,7 @@ def _rakuten_shop_slug(url: str) -> str:
 
 def product_haystack(product: Dict[str, Any]) -> List[Tuple[str, str]]:
     """返回 (字段名, 原文) 供匹配与飞书展示。"""
-    url = str(product.get("url") or "").strip()
+    url = unwrap_rakuten_item_url(str(product.get("url") or "").strip())
     fields = [
         ("name", str(product.get("name") or "")),
         ("url", url),
@@ -344,6 +363,91 @@ def _scrub(text: str, excludes: Tuple[str, ...]) -> str:
             continue
         out = re.sub(re.escape(ex), " ", out, flags=re.IGNORECASE)
     return out
+
+
+def prohibited_notice_lines(hit: ProhibitedHit) -> List[str]:
+    """飞书正文：禁运需人工确认，并带上命中的词。"""
+    return [
+        "该商品可能为禁运品，需要人工代购确认是否可发送后再处理",
+        "分类：%s" % hit.category,
+        "命中关键词：%s（字段 %s）" % (hit.keyword, hit.field),
+        "文本：%s" % hit.snippet,
+    ]
+
+
+class ProhibitedItemBlocked(Exception):
+    """详情页标题命中禁售。调用方应停单并飞书，不要继续加购。"""
+
+    def __init__(self, hit: ProhibitedHit):
+        self.hit = hit
+        super().__init__(
+            "疑似禁运品 分类=%s 关键词=%s" % (hit.category, hit.keyword)
+        )
+
+
+def notify_prohibited_stop(
+    notifier,
+    order: Dict[str, Any],
+    hit: ProhibitedHit,
+    logger,
+    site_label: str,
+    config: Optional[Dict[str, Any]] = None,
+) -> None:
+    """停单飞书。同一订单只发一次。"""
+    oid = str((order or {}).get("order_id") or "")
+    logger.warning(
+        "%s：疑似禁运品，停止自动下单 order=%s 分类=%s 关键词=%s 字段=%s",
+        site_label,
+        oid,
+        hit.category,
+        hit.keyword,
+        hit.field,
+    )
+    if was_notified(config, oid):
+        logger.info("%s：禁运已通知过，不再发飞书 order=%s", site_label, oid)
+        return
+    try:
+        notifier.notify_order_issue(
+            oid,
+            prohibited_notice_lines(hit),
+            user_id=(order or {}).get("user_id"),
+            extra="已停止自动下单，尚未付款。确认可发送后再人工处理。",
+        )
+        mark_notified(config, oid)
+    except Exception as e:
+        logger.warning("%s：禁运飞书失败 order=%s: %s", site_label, oid, e)
+
+
+def match_visible_page(driver, config: Optional[Dict[str, Any]] = None) -> Optional[ProhibitedHit]:
+    """只扫标题 / og:title / h1，不用整页 HTML，避免页脚和推荐商品误伤。"""
+    if not is_enabled(config):
+        return None
+    chunks: List[str] = []
+    try:
+        title = str(getattr(driver, "title", "") or "").strip()
+        if title:
+            chunks.append(title)
+    except Exception:
+        pass
+    try:
+        extra = driver.execute_script(
+            """
+            var out = [];
+            var og = document.querySelector('meta[property="og:title"]');
+            if (og && og.content) out.push(String(og.content));
+            var h = document.querySelector('h1');
+            if (h) out.push(String(h.innerText || h.textContent || ''));
+            return out;
+            """
+        )
+        if isinstance(extra, list):
+            chunks.extend(str(x).strip() for x in extra if str(x).strip())
+    except Exception:
+        pass
+    text = "\n".join(chunks).strip()
+    if not text:
+        return None
+    return match_text(text, config, field="page_title")
 
 
 def match_text(
