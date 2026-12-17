@@ -292,7 +292,7 @@ class RakutenBooksOrderProcessor(LoggerMixin):
 
     def _ensure_session_after_action(
         self, resume_url: Optional[str] = None, wait_seconds: float = 3.0
-    ) -> None:
+    ):
         """点击確定/次へ后可能异步跳到 session/upgrade。"""
         if not self.session_guard:
             return
@@ -322,7 +322,7 @@ class RakutenBooksOrderProcessor(LoggerMixin):
                 pass
         # 与市场购物车「購入手続き」一致：session/upgrade 可能异步跳转，最多等 8 秒
         wait = min(max(float(wait_seconds), 0.2), 8.0)
-        self.session_guard.ensure_after_possible_redirect(
+        return self.session_guard.ensure_after_possible_redirect(
             resume_url=target or None, wait_seconds=wait
         )
 
@@ -1875,10 +1875,21 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         ck = WebDriverWait(driver, 25).until(
             EC.element_to_be_clickable((By.CSS_SELECTOR, checkout_sel))
         )
-        driver.execute_script("arguments[0].click();", ck)
+        try:
+            ck.click()
+        except Exception as click_err:
+            self.logger.warning(
+                "乐天书店：ご購入手続き原生点击失败，改脚本点击: %s",
+                format_browser_error(click_err),
+            )
+            driver.execute_script("arguments[0].click();", ck)
         time.sleep(float(self.rb_cfg.get("wait_after_checkout_seconds", 4)))
         # 不把 resume 钉死购物车：登录 SSO 常直接落到确认页，再 get Cart 会白走一圈
-        self._ensure_session_after_action(wait_seconds=8.0)
+        logged_in = self._ensure_session_after_action(wait_seconds=8.0)
+        if logged_in is False:
+            raise RuntimeError(
+                "乐天登录密码框未出现（session/upgrade 壳层未注入表单），已停止重复点击ご購入手続き"
+            )
 
     def _recover_from_cookie_error_via_cart(self, driver) -> bool:
         """

@@ -544,8 +544,22 @@ class RakutenSessionGuard(LoggerMixin):
         self._password_submitted = False
         self._logged_challenger_wait = False
         self._timeout_recover_count = 0
-        # 先刷新：过期 cookie 的登录页不刷新就会一直无密码框 / Next 灰色
-        self._hard_reload_login_page(driver, "检测到登录页，先刷新再填密")
+        # 已在 #/sign_in/password 时先别刷新。1137832 三次 token 都是刷新后
+        # bodyLen 钉死、密码框始终不出现；刷新把乐天刚打开的那一页盖掉了。
+        snap0 = self._widget_snapshot(driver)
+        hash0 = str(snap0.get("hash") or "").lower()
+        if (
+            "sign_in/password" in hash0
+            and not self._snap_session_timeout(snap0)
+            and not snap0.get("pwd")
+            and not snap0.get("shadowPwd")
+        ):
+            self.logger.info(
+                "登录页已在密码步且无超时红字，先不刷新，直接等密码框 snap=%s",
+                snap0,
+            )
+        else:
+            self._hard_reload_login_page(driver, "检测到登录页，先刷新再填密")
         last_err = ""
         for upgrade_round in range(1, self.max_upgrade_rounds + 1):
             if not self.is_login_page(driver):
@@ -875,7 +889,7 @@ class RakutenSessionGuard(LoggerMixin):
         return False
 
     def _shell_kick_after_seconds(self, snap: Dict[str, Any]) -> float:
-        """r10-challenger 的 watchdog 在 15s/30s 才注入密码框。8 秒离开会被当成登录成功。"""
+        """壳层 body 不变就换页面。1137832 证明再等 32 秒、再刷新同一条 token 也不会出密码框。"""
         if self._snap_session_timeout(snap):
             return 8.0
         hosts = self._widget_host_names(snap)
@@ -883,7 +897,7 @@ class RakutenSessionGuard(LoggerMixin):
             "challenger" in h for h in hosts
         )
         if challenger:
-            return max(32.0, float(self.form_ready_seconds or 28))
+            return 12.0
         return 8.0
 
     def _snap_session_timeout(self, snap: Dict[str, Any]) -> bool:
@@ -1072,8 +1086,14 @@ class RakutenSessionGuard(LoggerMixin):
             return
         snap = self._widget_snapshot(driver)
         self.logger.warning("乐天登录 widget 卡住（%s）snap=%s", reason, snap)
-        # 入口「先刷新再填密」已经记过 _login_reloads。冻壳后仍要先再刷登录页，
-        # 不要把那一次入口刷新当成已经重开过，否则 8 秒就离开并把回购物车当成登录成功。
+        hosts = self._widget_host_names(snap)
+        challenger = bool(snap.get("challenger")) or any(
+            "challenger" in h for h in hosts
+        )
+        # 同一条 session/upgrade 再刷新，bodyLen 会原样钉死。直接回业务站。
+        if challenger and self._sso_reissue_count <= 0:
+            self._reissue_sso_from_site(driver, reason)
+            return
         if self._shell_kick_reloads <= 0:
             self._shell_kick_reloads += 1
             self._hard_reload_login_page(driver, reason)
@@ -1144,7 +1164,7 @@ class RakutenSessionGuard(LoggerMixin):
             ):
                 self._logged_challenger_wait = True
                 self.logger.info(
-                    "乐天登录：r10-challenger 壳层先等到 %.0f 秒再重开（密码框常在 15/30 秒后注入）",
+                    "乐天登录：密码壳层 %.0f 秒内无变化就离开，不再刷新同一条 session/upgrade",
                     kick_after,
                 )
             if (
