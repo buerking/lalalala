@@ -1659,9 +1659,7 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
         from src.order.prohibited_item_guard import (
             is_enabled,
             match_text,
-            mark_notified,
-            prohibited_notice_lines,
-            was_notified,
+            notify_prohibited_stop,
         )
 
         if not is_enabled(self.config):
@@ -1681,17 +1679,14 @@ class YahooFleaMarketOrderProcessor(LoggerMixin):
             field,
             (text or "")[:80],
         )
-        if not was_notified(self.config, order_id):
-            try:
-                self.feishu_notifier.notify_order_issue(
-                    order_id,
-                    prohibited_notice_lines(hit),
-                    user_id=order.get("user_id"),
-                    extra="已停止自动下单，尚未付款。确认可发送后再人工处理。",
-                )
-                mark_notified(self.config, order_id)
-            except Exception as e:
-                self.logger.warning("雅虎闲置：禁售飞书失败 order=%s: %s", order_id, e)
+        notify_prohibited_stop(
+            self.feishu_notifier,
+            order,
+            hit,
+            self.logger,
+            "雅虎闲置",
+            self.config,
+        )
         return self._make_summary(
             order,
             failure_reason=msg,

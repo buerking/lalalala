@@ -375,6 +375,52 @@ def prohibited_notice_lines(hit: ProhibitedHit) -> List[str]:
     ]
 
 
+def prohibited_order_log_text(hit: ProhibitedHit) -> str:
+    """用户端 / 后台订单日志。addOrderLogSimple 最多 500 字。"""
+    text = "该商品可能为禁运品（%s：%s），需要人工代购确认是否可发送后再处理。" % (
+        hit.category,
+        hit.keyword,
+    )
+    snippet = " ".join(str(hit.snippet or "").split())
+    if snippet:
+        text += "商品：%s" % snippet
+    return text
+
+
+def write_prohibited_order_log(
+    order: Dict[str, Any],
+    hit: ProhibitedHit,
+    config: Optional[Dict[str, Any]],
+    logger,
+) -> None:
+    """禁运拦截时写 addOrderLogSimple。失败只记日志，不挡住飞书。"""
+    from src.order.add_order_log import send_add_order_log_simple
+
+    cfg = config or {}
+    use_curl = (cfg.get("order_api") or {}).get("use_curl_for_order_api", True)
+    content = prohibited_order_log_text(hit)
+    oid = str((order or {}).get("order_id") or "")
+    if _remembered(cfg, oid, "logged_ids"):
+        if logger:
+            logger.info("禁运订单日志已写过，跳过 order=%s", oid)
+        return
+    try:
+        ok, err, _ = send_add_order_log_simple(
+            order, content, cfg, use_curl=bool(use_curl)
+        )
+    except Exception as e:
+        if logger:
+            logger.warning("禁运订单日志异常 order=%s: %s", oid, e)
+        return
+    if logger:
+        if ok:
+            logger.info("已写入禁运订单日志 order=%s content=%s", oid, content)
+        else:
+            logger.warning("写入禁运订单日志失败 order=%s err=%s", oid, err or "")
+    if ok:
+        _remember(cfg, oid, "logged_ids")
+
+
 class ProhibitedItemBlocked(Exception):
     """详情页标题命中禁售。调用方应停单并飞书，不要继续加购。"""
 
@@ -403,6 +449,7 @@ def notify_prohibited_stop(
         hit.keyword,
         hit.field,
     )
+    write_prohibited_order_log(order, hit, config, logger)
     if was_notified(config, oid):
         logger.info("%s：禁运已通知过，不再发飞书 order=%s", site_label, oid)
         return
@@ -525,44 +572,53 @@ def _memory_path(config: Optional[Dict[str, Any]]) -> str:
     return path
 
 
-def was_notified(config: Optional[Dict[str, Any]], order_id: str) -> bool:
+def _load_memory(path: str) -> Dict[str, Any]:
+    data: Dict[str, Any] = {"order_ids": [], "logged_ids": []}
+    if not os.path.exists(path):
+        return data
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            loaded = json.load(f) or {}
+    except Exception:
+        return data
+    if isinstance(loaded, dict):
+        data.update(loaded)
+    return data
+
+
+def _remembered(config: Optional[Dict[str, Any]], order_id: str, key: str) -> bool:
     oid = str(order_id or "").strip()
     if not oid:
         return False
     path = _memory_path(config)
-    if not os.path.exists(path):
-        return False
-    try:
-        with open(path, "r", encoding="utf-8") as f:
-            data = json.load(f) or {}
-    except Exception:
-        return False
-    ids = data.get("order_ids") or []
+    ids = _load_memory(path).get(key) or []
     return oid in {str(x) for x in ids}
 
 
-def mark_notified(config: Optional[Dict[str, Any]], order_id: str) -> None:
+def _remember(config: Optional[Dict[str, Any]], order_id: str, key: str) -> None:
     oid = str(order_id or "").strip()
     if not oid:
         return
     path = _memory_path(config)
     with _lock:
-        data: Dict[str, Any] = {"order_ids": []}
-        if os.path.exists(path):
-            try:
-                with open(path, "r", encoding="utf-8") as f:
-                    data = json.load(f) or {"order_ids": []}
-            except Exception:
-                data = {"order_ids": []}
-        ids = [str(x) for x in (data.get("order_ids") or []) if str(x).strip()]
+        data = _load_memory(path)
+        ids = [str(x) for x in (data.get(key) or []) if str(x).strip()]
         if oid not in ids:
             ids.append(oid)
-        data["order_ids"] = ids[-500:]
+        data[key] = ids[-500:]
         os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
         tmp = path + ".tmp"
         with open(tmp, "w", encoding="utf-8") as f:
             json.dump(data, f, ensure_ascii=False, indent=2)
         os.replace(tmp, path)
+
+
+def was_notified(config: Optional[Dict[str, Any]], order_id: str) -> bool:
+    return _remembered(config, order_id, "order_ids")
+
+
+def mark_notified(config: Optional[Dict[str, Any]], order_id: str) -> None:
+    _remember(config, order_id, "order_ids")
 
 
 def keyword_editor_state(config: Optional[Dict[str, Any]] = None) -> Dict[str, Any]:

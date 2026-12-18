@@ -1066,6 +1066,7 @@ class YahooBargainService(LoggerMixin):
             inspect_order,
             is_enabled,
             match_text,
+            write_prohibited_order_log,
         )
 
         if not is_enabled(self.config):
@@ -1078,6 +1079,9 @@ class YahooBargainService(LoggerMixin):
         oid = str(rec.get("order_id") or "")
         note = "禁售商品 %s 关键词=%s" % (hit.category, hit.keyword)
         self.logger.warning("雅虎闲置议价：%s order=%s", note, oid)
+        write_prohibited_order_log(
+            order or record_to_order(rec), hit, self.config, self.logger
+        )
         self._consume(
             rec,
             "lost",

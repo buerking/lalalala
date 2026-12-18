@@ -598,10 +598,8 @@ class SiteRunner:
         """拉单后、下单前：标题/URL 命中禁售关键词则跳过，飞书只发一次。"""
         from src.order.prohibited_item_guard import (
             is_enabled,
-            mark_notified,
-            prohibited_notice_lines,
+            notify_prohibited_stop,
             split_orders,
-            was_notified,
         )
         from src.notification.feishu_notifier import FeishuNotifier
 
@@ -628,19 +626,14 @@ class SiteRunner:
                 hit.keyword,
                 hit.field,
             )
-            if was_notified(self.merged_config, oid):
-                self._logger().info("%s禁售已通知过，不再发飞书 order=%s", tag, oid)
-                continue
-            try:
-                notifier.notify_order_issue(
-                    oid,
-                    prohibited_notice_lines(hit),
-                    user_id=order.get("user_id"),
-                    extra="已停止自动下单，尚未付款。确认可发送后再人工处理。",
-                )
-                mark_notified(self.merged_config, oid)
-            except Exception as e:
-                self._logger().warning("禁售飞书失败 order=%s: %s", oid, e)
+            notify_prohibited_stop(
+                notifier,
+                order,
+                hit,
+                self._logger(),
+                (tag or "禁售").strip(),
+                self.merged_config,
+            )
         return kept
 
     def _apply_yahoo_network_retry_queue(
