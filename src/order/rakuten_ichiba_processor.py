@@ -341,6 +341,114 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         # 跳转后若落到统一登录站：自动填密再回到目标业务页
         self._ensure_session_after_nav(driver, resume_url=target)
 
+    def _default_page_load_timeout(self) -> float:
+        try:
+            return float((self.config.get("browser") or {}).get("page_load_timeout") or 30)
+        except Exception:
+            return 30.0
+
+    def _pdp_load_limits(self) -> Tuple[float, float]:
+        """详情页单次打开：Selenium 超时，以及含超时后继续等待的最长时间。"""
+        try:
+            timeout = float(self.ri_cfg.get("pdp_page_load_timeout_seconds", 60) or 60)
+        except Exception:
+            timeout = 60.0
+        try:
+            max_s = float(self.ri_cfg.get("pdp_load_max_seconds", 90) or 90)
+        except Exception:
+            max_s = 90.0
+        timeout = max(15.0, timeout)
+        max_s = max(timeout, max_s)
+        return timeout, max_s
+
+    def _restore_page_load_timeout(self, driver) -> None:
+        try:
+            driver.set_page_load_timeout(self._default_page_load_timeout())
+        except Exception:
+            pass
+
+    def _load_pdp_once(self, driver, url: str, *, refresh: bool) -> None:
+        """
+        打开或刷新详情页。超时后若正文已出，再 window.stop()。
+        仍是白屏时先不 stop，继续等到单次最长时间，避免把还在渲染的脚本停掉。
+        """
+        timeout, max_s = self._pdp_load_limits()
+        started = time.time()
+        action = "刷新" if refresh else "打开"
+        try:
+            driver.set_page_load_timeout(timeout)
+        except Exception:
+            pass
+        timed_out = False
+        try:
+            if refresh:
+                driver.refresh()
+            else:
+                driver.get(url)
+        except TimeoutException:
+            timed_out = True
+            self.logger.warning(
+                "乐天市场：详情页%s超时 %.0f 秒 url=%s",
+                action,
+                timeout,
+                url,
+            )
+        finally:
+            self._restore_page_load_timeout(driver)
+
+        state = self._pdp_render_state(driver)
+        if not state.get("blank"):
+            if timed_out:
+                try:
+                    driver.execute_script("window.stop();")
+                except Exception:
+                    pass
+                self.logger.info(
+                    "乐天市场：详情页%s超时但正文已渲染，已停止剩余加载 textLen=%s",
+                    action,
+                    state.get("textLen"),
+                )
+            return
+
+        if not timed_out:
+            return
+
+        self.logger.warning(
+            "乐天市场：详情页%s超时后仍是白屏，暂不停止加载，继续等到单次上限 %.0f 秒",
+            action,
+            max_s,
+        )
+        deadline = started + max_s
+        while time.time() < deadline:
+            state = self._pdp_render_state(driver)
+            if not state.get("blank"):
+                try:
+                    driver.execute_script("window.stop();")
+                except Exception:
+                    pass
+                self.logger.info(
+                    "乐天市场：详情页%s超时后正文已渲染 textLen=%s 用时=%.1f秒",
+                    action,
+                    state.get("textLen"),
+                    time.time() - started,
+                )
+                return
+            time.sleep(0.4)
+        try:
+            driver.execute_script("window.stop();")
+        except Exception:
+            pass
+        self.logger.warning(
+            "乐天市场：详情页%s达到单次上限 %.0f 秒仍是白屏，已停止本次加载",
+            action,
+            max_s,
+        )
+
+    def _navigate_pdp(self, driver, url: str) -> None:
+        target = url.split("#")[0]
+        self._load_pdp_once(driver, target, refresh=False)
+        self._ensure_session_after_nav(driver, resume_url=target)
+
     def _ensure_rakuten_session(self, resume_url=None) -> None:
         """若落在乐天统一登录域名，则按配置自动填密码继续。"""
         if not self.session_guard:
@@ -712,6 +820,95 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         except Exception as e:
             # 刷新时窗口已死：上抛给 clear_cart 做恢复重试
             raise
+
+    def _pdp_render_state(self, driver) -> Dict[str, Any]:
+        """详情页是否还是白屏空壳。标题可能已有，正文和加购按钮尚未出来。"""
+        try:
+            state = driver.execute_script(
+                """
+                var body = document.body;
+                var text = '';
+                var htmlLen = 0;
+                if (body) {
+                  text = (body.innerText || '').replace(/\\s+/g, ' ').trim();
+                  htmlLen = (body.innerHTML || '').length;
+                }
+                var marker = document.querySelector(
+                  'h1, #addToCartMainPcButton, #addToCartFloatingPcButton,'
+                  + '[irc="AddToCartPurchaseButtonFixed"],'
+                  + '[irc="AddToCartPurchaseButtonFloating"],'
+                  + 'button[aria-label*="かご"], button[aria-label*="購入手続き"]'
+                );
+                return {
+                  textLen: text.length,
+                  htmlLen: htmlLen,
+                  hasMarker: !!marker,
+                  readyState: document.readyState || ''
+                };
+                """
+            ) or {}
+        except Exception:
+            return {
+                "blank": True,
+                "textLen": 0,
+                "htmlLen": 0,
+                "hasMarker": False,
+                "readyState": "",
+            }
+        text_len = int(state.get("textLen") or 0)
+        html_len = int(state.get("htmlLen") or 0)
+        has_marker = bool(state.get("hasMarker"))
+        # 1141177 白屏时 body 只有一条统计脚本，正文长度为 0。
+        blank = (not has_marker) and text_len < 40 and html_len < 800
+        return {
+            "blank": blank,
+            "textLen": text_len,
+            "htmlLen": html_len,
+            "hasMarker": has_marker,
+            "readyState": str(state.get("readyState") or ""),
+        }
+
+    def _ensure_pdp_rendered(self, driver, url: str) -> None:
+        """
+        详情页白屏时刷新。加载超时后的 window.stop() 会停掉尚未执行的脚本，
+        页面只剩标题；手动刷新后正文才会出来。
+        """
+        state = self._pdp_render_state(driver)
+        if not state.get("blank"):
+            return
+        retries = max(1, int(self.ri_cfg.get("pdp_blank_refresh_retries", 2) or 2))
+        _, max_s = self._pdp_load_limits()
+        self.logger.warning(
+            "乐天市场：详情页白屏，正文未渲染 textLen=%s htmlLen=%s ready=%s，开始刷新 url=%s",
+            state.get("textLen"),
+            state.get("htmlLen"),
+            state.get("readyState"),
+            url,
+        )
+        for i in range(retries):
+            self.logger.info(
+                "乐天市场：详情页白屏，刷新 %s/%s，单次最长 %.0f 秒",
+                i + 1,
+                retries,
+                max_s,
+            )
+            try:
+                self._load_pdp_once(driver, url, refresh=True)
+            except Exception as e:
+                self.logger.warning("乐天市场：详情页刷新失败: %s", e)
+            state = self._pdp_render_state(driver)
+            if not state.get("blank"):
+                self.logger.info(
+                    "乐天市场：详情页刷新后已渲染 textLen=%s htmlLen=%s",
+                    state.get("textLen"),
+                    state.get("htmlLen"),
+                )
+                return
+        state = self._pdp_render_state(driver)
+        raise RuntimeError(
+            "详情页白屏，刷新 %s 次后仍未渲染出商品内容 textLen=%s htmlLen=%s url=%s"
+            % (retries, state.get("textLen"), state.get("htmlLen"), url)
+        )
 
     def _cart_is_explicitly_empty(self, driver) -> bool:
         texts = self.ri_cfg.get("cart_empty_texts") or [
@@ -4747,8 +4944,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         direct_url = self._direct_product_url(product_url)
         if direct_url != product_url:
             self.logger.info("乐天市场：已将跟踪链接转换为商品直链: %s", direct_url)
-        self._navigate(driver, direct_url)
+        self._navigate_pdp(driver, direct_url)
         time.sleep(float(self.ri_cfg.get("wait_after_pdp_load_seconds", 2)))
+        self._ensure_pdp_rendered(driver, direct_url)
         self._dismiss_interruptions(driver)
         self._raise_if_page_prohibited(driver)
         # 部分店铺（如楽天24エクスプレス）会跳转到子域，记录最终 URL 便于排查
@@ -4757,7 +4955,10 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             if final_url and final_url.split("#")[0] != direct_url.split("#")[0]:
                 self.logger.info("乐天市场：商品页发生跳转 %s → %s", direct_url, final_url)
                 direct_url = final_url.split("#")[0]
-        except Exception:
+                self._ensure_pdp_rendered(driver, direct_url)
+        except Exception as e:
+            if "详情页白屏" in str(e):
+                raise
             final_url = ""
         # 跳到书店站后：抛出转交信号（整单未加购时由 process_order 转交书店流程）
         if is_rakuten_books_product_url(direct_url) or is_rakuten_books_product_url(
@@ -5547,6 +5748,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             isinstance(actual, str) and actual.startswith("err:")
         ):
             if on_pdp:
+                blank_reason = str(getattr(self, "_last_qty_fail_reason", "") or "")
+                if "详情页白屏" in blank_reason:
+                    return blank_reason
                 return (
                     "仍停在详情页，加购未进入购物车"
                     "（可能无按钮、售罄、预约空壳或加购点击未生效）"
@@ -5613,6 +5817,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                     return
             except Exception as e:
                 self.logger.warning("乐天市场：%s加购尝试失败: %s", label, e)
+                if "详情页白屏" in str(e):
+                    self._last_qty_fail_reason = str(e)
                 # 书店跳转无法用市场按钮加购，不必再试浮动区域
                 if "乐天书店" in str(e):
                     raise
