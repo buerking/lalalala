@@ -297,7 +297,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
 
     @staticmethod
     def _line_no_for_check_cart(product: Dict[str, Any]) -> str:
-        """checkCart 对账键必须是 List.GoodsNo；空时不要用 GoodsId 顶替。"""
+        """checkCart 的 No 只传 List.GoodsNo。为空就传空，不用 GoodsId 或 URL 顶替。"""
         return str(product.get("goods_no") or "").strip()
 
     @staticmethod
@@ -4707,16 +4707,18 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         重要：按接口 List **逐行**组装（与 addedCartCallback 一致），不要按 URL 合并。
         订单常把同 SKU 拆成多行（如 4 行×qty1）；合并成 1 条 Num=4 时，
         后台按订单行对账易 Data=false（浏览器车已正确也会被拦）。
+        GoodsNo 为空时 No 传空，用该行 GoodsUrl 作为对账键，不能整行丢掉。
         Price 用购物车单价；金额汇总仍以页面小计/实付为准。
         """
         store = self._store_name()
         price_by_key = self._cart_unit_prices_by_key(driver)
         goods_list: List[Dict[str, Any]] = []
         for p in cart_products:
+            url = str(p.get("url") or "").strip()
             no = self._line_no_for_check_cart(p)
-            if not no:
+            if not url and not no:
                 continue
-            key = self._product_cart_key(str(p.get("url") or "")) or ("no:" + no)
+            key = self._product_cart_key(url) or ("no:" + no)
             try:
                 num = max(1, int(p.get("quantity") or 1))
             except Exception:
@@ -4733,9 +4735,8 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                     price = int(round(float(p.get("price") or 0)))
                 except Exception:
                     price = 0
-            goods_list.append(
-                {"No": no, "Num": num, "StoreName": store, "Price": price}
-            )
+            row = {"No": no, "Num": num, "StoreName": store, "Price": price, "Url": url}
+            goods_list.append(row)
 
         goods_fee, operate_fee, total = self._parse_cart_totals(driver)
         if not goods_list:
@@ -6183,10 +6184,11 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         grouped: List[Dict[str, Any]] = []
         group_by_key: Dict[str, Dict[str, Any]] = {}
         for p in cart_products:
+            url = str(p.get("url") or "").strip()
             no = self._line_no_for_check_cart(p)
-            if not no:
+            if not url and not no:
                 continue
-            key = self._product_cart_key(str(p.get("url") or "")) or ("no:" + no)
+            key = self._product_cart_key(url) or ("no:" + no)
             try:
                 expected_num = max(1, int(p.get("quantity") or 1))
             except Exception:
@@ -6197,6 +6199,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             group = {
                 "key": key,
                 "no": no,
+                "url": url,
                 "quantity": expected_num,
                 "product": p,
             }
@@ -6212,6 +6215,7 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
         for i, group in enumerate(grouped):
             p = group["product"]
             no = str(group["no"])
+            url = str(group.get("url") or p.get("url") or "").strip()
             expected_num = int(group["quantity"])
             if i < len(page_lines):
                 price, num = page_lines[i]
@@ -6228,7 +6232,9 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
                 num = expected_num
             if num <= 0:
                 num = 1
-            goods_list.append({"No": no, "Num": num, "StoreName": store, "Price": price})
+            goods_list.append(
+                {"No": no, "Num": num, "StoreName": store, "Price": price, "Url": url}
+            )
 
         goods_fee, operate_fee, total = self._parse_confirm_totals(driver)
         if not goods_list:
@@ -7094,118 +7100,99 @@ class RakutenIchibaOrderProcessor(LoggerMixin):
             return False, self._make_summary(order, failure_reason=msg)
 
         if not goods_list:
-            if missing_gno_notified:
-                self.logger.warning(
-                    "乐天市场：缺 GoodsNo，无法按接口 No 组装 checkCart，跳过校验并继续结算 "
-                    "Total=%s GoodsFee=%s OperateFee=%s",
-                    total,
-                    goods_fee,
-                    operate_fee,
-                )
-                ok_chk, chk_err, chk_raw = True, "", "skip_empty_goods_no"
-            else:
-                return False, self._make_summary(
-                    order,
-                    failure_reason="无法组装结算校验商品列表（请确认接口 List 含 goods_no）",
-                )
-        else:
-            ok_chk, chk_err, chk_raw = False, "", ""
-            shot_path = None
+            return False, self._make_summary(
+                order,
+                failure_reason="无法组装结算校验商品列表（请确认接口 List 含 GoodsUrl）",
+            )
+        if missing_gno_notified:
+            self.logger.info(
+                "乐天市场：GoodsNo 为空，checkCart 按 URL 逐行提交，No 传空 goods=%s",
+                len(goods_list),
+            )
+        ok_chk, chk_err, chk_raw = False, "", ""
+        shot_path = None
+        try:
+            uploaded = ""
             try:
-                uploaded = ""
+                shot_path = take_full_page_screenshot(driver)
+                uploaded = upload_screenshot_get_url(shot_path, self.config) or ""
+            except Exception as e:
+                self.logger.warning("乐天市场：确认页截图/上传异常: %s", e)
+            screen_url, used_ph = screenshot_url_or_placeholder(uploaded, self.config)
+            if used_ph:
+                self.logger.warning(
+                    "乐天市场：确认页截图上传失败，使用占位图继续 checkCart url=%s",
+                    screen_url,
+                )
                 try:
-                    shot_path = take_full_page_screenshot(driver)
-                    uploaded = upload_screenshot_get_url(shot_path, self.config) or ""
+                    self.feishu_notifier.notify_order_issue(
+                        str(order.get("order_id") or ""),
+                        [
+                            "确认页截图上传失败，已用占位图继续结算校验，请人工核对页面。",
+                            "占位图: %s" % screen_url,
+                        ],
+                        user_id=order.get("user_id"),
+                        extra="仅报警，不中断下单。",
+                    )
                 except Exception as e:
-                    self.logger.warning("乐天市场：确认页截图/上传异常: %s", e)
-                screen_url, used_ph = screenshot_url_or_placeholder(uploaded, self.config)
-                if used_ph:
-                    self.logger.warning(
-                        "乐天市场：确认页截图上传失败，使用占位图继续 checkCart url=%s",
-                        screen_url,
-                    )
-                    try:
-                        self.feishu_notifier.notify_order_issue(
-                            str(order.get("order_id") or ""),
-                            [
-                                "确认页截图上传失败，已用占位图继续结算校验，请人工核对页面。",
-                                "占位图: %s" % screen_url,
-                            ],
-                            user_id=order.get("user_id"),
-                            extra="仅报警，不中断下单。",
-                        )
-                    except Exception as e:
-                        self.logger.warning("乐天市场：截图占位飞书提醒失败: %s", e)
-                ok_chk, chk_err, chk_raw = check_cart_goods_simple(
-                    order,
-                    total=total,
-                    goods_fee=goods_fee,
-                    operate_fee=operate_fee,
-                    screenshot_url=screen_url,
-                    config=self.config,
-                    goods_list_override=goods_list,
-                    use_curl=use_curl,
-                )
-                self.logger.info(
-                    "乐天市场：checkCart 结果 ok=%s err=%s GoodsList=%s raw=%s",
-                    ok_chk,
-                    chk_err or "",
-                    goods_list,
-                    (chk_raw or "")[:400],
-                )
-            finally:
-                if shot_path:
-                    try:
-                        import os
+                    self.logger.warning("乐天市场：截图占位飞书提醒失败: %s", e)
+            ok_chk, chk_err, chk_raw = check_cart_goods_simple(
+                order,
+                total=total,
+                goods_fee=goods_fee,
+                operate_fee=operate_fee,
+                screenshot_url=screen_url,
+                config=self.config,
+                goods_list_override=goods_list,
+                use_curl=use_curl,
+            )
+            self.logger.info(
+                "乐天市场：checkCart 结果 ok=%s err=%s GoodsList=%s raw=%s",
+                ok_chk,
+                chk_err or "",
+                goods_list,
+                (chk_raw or "")[:400],
+            )
+        finally:
+            if shot_path:
+                try:
+                    import os
 
-                        os.remove(shot_path)
-                    except Exception:
-                        pass
+                    os.remove(shot_path)
+                except Exception:
+                    pass
 
-            if not ok_chk:
-                if is_cart_goods_mismatch_error(chk_err, chk_raw):
-                    msg = chk_err or "checkCartGoodsSimple：购物车与订单商品不一致"
-                    self.logger.error(
-                        "乐天市场：禁止继续结算（商品不一致） err=%s order=%s",
-                        msg,
-                        order_id,
-                    )
-                    try:
-                        self.feishu_notifier.notify_order_issue(
-                            str(order_id),
-                            [msg],
-                            user_id=order.get("user_id"),
-                            extra="乐天市场：购物车与订单商品不一致，已停止，未进入结算。",
-                        )
-                    except Exception:
-                        pass
-                    return False, self._make_summary(
-                        order,
-                        failure_reason=msg,
-                        check_cart_requested=True,
-                        check_cart_response=(chk_raw or "")[:500],
-                    )
-                if missing_gno_notified:
-                    self.logger.warning(
-                        "乐天市场：checkCart 失败但本单缺 GoodsNo，且非商品不一致，继续结算 err=%s",
-                        chk_err,
-                    )
-                else:
-                    try:
-                        self.feishu_notifier.notify_order_issue(
-                            str(order_id),
-                            [chk_err or "checkCartGoodsSimple 失败"],
-                            user_id=order.get("user_id"),
-                            extra="乐天市场结算校验失败（购物车金额）",
-                        )
-                    except Exception:
-                        pass
-                    return False, self._make_summary(
-                        order,
-                        failure_reason=chk_err or "checkCartGoodsSimple 失败",
-                        check_cart_requested=True,
-                        check_cart_response=(chk_raw or "")[:500],
-                    )
+        if not ok_chk:
+            mismatch = is_cart_goods_mismatch_error(chk_err, chk_raw)
+            msg = chk_err or (
+                "checkCartGoodsSimple：购物车与订单商品不一致"
+                if mismatch
+                else "checkCartGoodsSimple 失败"
+            )
+            self.logger.error(
+                "乐天市场：checkCart 未通过，禁止继续结算 err=%s order=%s",
+                msg,
+                order_id,
+            )
+            try:
+                self.feishu_notifier.notify_order_issue(
+                    str(order_id),
+                    [msg],
+                    user_id=order.get("user_id"),
+                    extra=(
+                        "乐天市场：购物车与订单商品不一致，已停止，未进入结算。"
+                        if mismatch
+                        else "乐天市场结算校验失败（购物车金额），已停止，未进入结算。"
+                    ),
+                )
+            except Exception:
+                pass
+            return False, self._make_summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response=(chk_raw or "")[:500],
+            )
 
         try:
             self._shop_checkout(driver)

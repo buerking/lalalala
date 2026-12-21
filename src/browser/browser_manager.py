@@ -12,11 +12,16 @@ from selenium.webdriver.common.by import By
 from selenium.webdriver.remote.webdriver import WebDriver
 from selenium.webdriver.support.ui import WebDriverWait
 from selenium.webdriver.support import expected_conditions as EC
-from typing import Dict, Any, Optional, Union
+from typing import Dict, Any, List, Optional, Union
+import json
 import logging
 import os
 import re
+import shutil
 import subprocess
+import tempfile
+import urllib.request
+import zipfile
 from pathlib import Path
 
 from src.utils.logger import LoggerMixin
@@ -201,6 +206,198 @@ class BrowserManager(LoggerMixin):
             return None
         return driver_path
 
+    def _driver_cache_roots(self) -> List[Path]:
+        roots = [
+            self._project_root() / "data" / "driver_cache" / "chromedriver",
+            Path.home() / ".cache" / "selenium" / "chromedriver",
+        ]
+        local = os.environ.get("LOCALAPPDATA") or ""
+        if local:
+            roots.append(Path(local) / "selenium" / "chromedriver")
+        return roots
+
+    def _iter_cached_chromedrivers(self) -> List[Path]:
+        found: List[Path] = []
+        seen = set()
+        for root in self._driver_cache_roots():
+            if not root.is_dir():
+                continue
+            try:
+                matches = list(root.rglob("chromedriver.exe"))
+            except Exception:
+                continue
+            for path in matches:
+                key = str(path.resolve()).lower()
+                if key in seen or not path.is_file():
+                    continue
+                seen.add(key)
+                found.append(path)
+        return found
+
+    @staticmethod
+    def _version_tuple(text: str) -> tuple:
+        parts = re.findall(r"\d+", str(text or ""))
+        nums = []
+        for part in parts[:4]:
+            try:
+                nums.append(int(part))
+            except ValueError:
+                break
+        while len(nums) < 4:
+            nums.append(0)
+        return tuple(nums)
+
+    def _cached_driver_major(self, path: Path) -> Optional[int]:
+        for part in path.parts:
+            major = self._major_from_text(part)
+            if major and major >= 70 and (
+                part[:1].isdigit() or part.lower().startswith("chromedriver-")
+            ):
+                return major
+        return self._major_from_text(self._driver_version_text(path))
+
+    def _find_cached_chromedriver(self, chrome_major: int) -> Optional[Path]:
+        best: Optional[Path] = None
+        best_ver: tuple = ()
+        for path in self._iter_cached_chromedrivers():
+            major = self._cached_driver_major(path)
+            if major != chrome_major:
+                continue
+            version = self._version_tuple(self._driver_version_text(path) or path.parent.name)
+            if best is None or version > best_ver:
+                best = path
+                best_ver = version
+        return best
+
+    def _http_get(self, url: str, timeout: int) -> bytes:
+        req = urllib.request.Request(
+            url,
+            headers={"User-Agent": "paypay-chromedriver-cache"},
+        )
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return resp.read()
+
+    def _chromedriver_download_urls(self, chrome_major: int, chrome_version: str) -> List[str]:
+        version = ""
+        official = ""
+        meta_urls = (
+            "https://googlechromelabs.github.io/chrome-for-testing/latest-versions-per-milestone-with-downloads.json",
+        )
+        for meta in meta_urls:
+            try:
+                data = json.loads(self._http_get(meta, 12).decode("utf-8", "replace"))
+                item = ((data.get("milestones") or {}).get(str(chrome_major)) or {})
+                version = str(item.get("version") or "").strip()
+                for row in ((item.get("downloads") or {}).get("chromedriver") or []):
+                    if str(row.get("platform") or "") == "win64" and row.get("url"):
+                        official = str(row.get("url"))
+                        break
+                if official:
+                    break
+            except Exception as e:
+                self.logger.warning("读取 Chrome 驱动版本列表失败: %s", e)
+        if not version:
+            version = str(chrome_version or "").strip()
+        if not official and version:
+            official = (
+                "https://storage.googleapis.com/chrome-for-testing-public/"
+                "%s/win64/chromedriver-win64.zip" % version
+            )
+        urls: List[str] = []
+        if version:
+            urls.append(
+                "https://cdn.npmmirror.com/binaries/chrome-for-testing/"
+                "%s/win64/chromedriver-win64.zip" % version
+            )
+        if official and official not in urls:
+            urls.append(official)
+        return urls
+
+    def _download_matching_chromedriver(
+        self, chrome_version: str, chrome_major: int
+    ) -> Optional[Path]:
+        urls = self._chromedriver_download_urls(chrome_major, chrome_version)
+        if not urls:
+            return None
+        cache_root = self._project_root() / "data" / "driver_cache" / "chromedriver"
+        last_err = ""
+        for url in urls:
+            self.logger.info("正在下载与 Chrome %s 匹配的驱动: %s", chrome_major, url)
+            tmp_dir = None
+            try:
+                blob = self._http_get(url, 45)
+                tmp_dir = tempfile.mkdtemp(prefix="chromedriver_")
+                zip_path = Path(tmp_dir) / "driver.zip"
+                zip_path.write_bytes(blob)
+                with zipfile.ZipFile(zip_path) as zf:
+                    zf.extractall(tmp_dir)
+                extracted = None
+                for path in Path(tmp_dir).rglob("chromedriver.exe"):
+                    extracted = path
+                    break
+                if extracted is None:
+                    raise RuntimeError("压缩包里没有 chromedriver.exe")
+                version_text = self._driver_version_text(extracted)
+                if self._major_from_text(version_text) != chrome_major:
+                    raise RuntimeError("下载的驱动版本不匹配: %s" % version_text)
+                ver_name = ".".join(str(x) for x in self._version_tuple(version_text)) or str(chrome_major)
+                dest_dir = cache_root / ver_name
+                dest_dir.mkdir(parents=True, exist_ok=True)
+                dest = dest_dir / "chromedriver.exe"
+                shutil.copy2(extracted, dest)
+                self.logger.info("已缓存匹配驱动 %s -> %s", version_text, dest)
+                return dest
+            except Exception as e:
+                last_err = str(e)
+                self.logger.warning("下载驱动失败 %s: %s", url, e)
+            finally:
+                if tmp_dir:
+                    shutil.rmtree(tmp_dir, ignore_errors=True)
+        if last_err:
+            self.logger.warning("未能下载匹配的 Chrome 驱动: %s", last_err)
+        return None
+
+    def _resolve_chromedriver_path(self, browser_binary: str) -> Optional[Path]:
+        """
+        固定驱动大版本一致就直接用。
+        不一致时先找本地缓存，没有再限时下载，避免每次都卡在 Selenium Manager。
+        """
+        pinned = self._get_driver_binary_path()
+        auto_match = self.browser_config.get("driver_auto_match", True)
+        if auto_match is False:
+            return pinned
+        chrome_version = self._win_product_version(Path(browser_binary))
+        chrome_major = self._major_from_text(chrome_version)
+        if pinned:
+            driver_major = self._major_from_text(self._driver_version_text(pinned))
+            if not chrome_major or not driver_major or chrome_major == driver_major:
+                return pinned
+            self.logger.warning(
+                "固定驱动 %s 大版本 %s，当前 Chrome %s，改为使用本地缓存或限时下载",
+                pinned,
+                driver_major,
+                chrome_major,
+            )
+        elif not chrome_major:
+            return None
+        cached = self._find_cached_chromedriver(chrome_major) if chrome_major else None
+        if cached:
+            self.logger.info(
+                "使用本地缓存驱动 %s（Chrome %s）",
+                cached,
+                chrome_major,
+            )
+            return cached
+        if chrome_major:
+            downloaded = self._download_matching_chromedriver(chrome_version, chrome_major)
+            if downloaded:
+                return downloaded
+        self.logger.warning(
+            "本地没有 Chrome %s 的驱动，且限时下载失败，最后才交给 Selenium Manager",
+            chrome_major or "?",
+        )
+        return None
+
     def _create_webdriver(
         self,
         engine: str,
@@ -347,9 +544,12 @@ class BrowserManager(LoggerMixin):
                 self.logger.warning("未配置用户数据目录，登录状态将不会保持")
                 self.logger.warning("建议在config.yaml中配置 browser.user_data_dir")
 
-            driver_path = self._skip_mismatched_pinned_driver(
-                self._get_driver_binary_path(), binary
-            )
+            if engine == "edge":
+                driver_path = self._skip_mismatched_pinned_driver(
+                    self._get_driver_binary_path(), binary
+                )
+            else:
+                driver_path = self._resolve_chromedriver_path(binary)
             self.logger.info("启动浏览器 engine=%s binary=%s", engine, binary)
             if driver_path is None:
                 self.logger.info(
