@@ -29,7 +29,8 @@
     .card.step { border-left: 4px solid var(--step); }
     .hint { color:var(--muted); font-size:12px; line-height:1.55; }
     .api { color:#7dd3c7; font-size:12px; margin:0 0 8px; }
-    pre { background:#0f1419; padding:10px; border-radius:8px; overflow:auto; font-size:12px; }
+    pre { background:#0f1419; padding:10px; border-radius:8px; overflow:auto; font-size:12px; white-space:pre-wrap; word-break:break-word; }
+    #dry_run_log { min-height:180px; max-height:420px; margin-top:8px; border:1px solid #334155; }
     .ok { color:#6dd38a; } .err { color:var(--danger); }
     h2 { font-size:15px; margin:0 0 6px; }
     .arrived { background:#121a24; padding:10px 12px; border-radius:8px; margin-top:8px; }
@@ -481,10 +482,13 @@ function collectPages(prefix) {
   const stage = prefix === "chk" ? "check_cart" : "confirm_pay";
   for (let i=0; i<n; i++) {
     const waitRaw = $("#"+prefix+"_p"+i+"_waitload").value;
+    const pageTitle = $("#"+prefix+"_p"+i+"_pagetitle").value;
+    const arrived = collectArrived(prefix+"_p"+i);
+    arrived.title_contains = (arrived.title_contains || []).filter(x => x !== pageTitle);
     const row = {
       id: $("#"+prefix+"_p"+i+"_id").value || ("page"+(i+1)),
-      title: $("#"+prefix+"_p"+i+"_pagetitle").value,
-      arrived: collectArrived(prefix+"_p"+i),
+      title: pageTitle,
+      arrived: arrived,
       next_button: readLocBox(stage+".pages."+i+".next_button", {primary:[], fallback:[]}),
       checkboxes: readLocBox(stage+".pages."+i+".checkboxes", []),
     };
@@ -629,8 +633,9 @@ function renderEditor(d) {
         <button type="button" class="ghost" onclick="stopDryRun()">关闭试运行浏览器</button>
       </div>
       <div class="ok-tip" id="tip_dry_run" style="text-align:left; margin-top:8px"></div>
-      <p class="hint" id="dry_run_log_path"></p>
-      <pre id="dry_run_log" style="max-height:360px; margin-top:8px"></pre>
+      <p class="hint" id="dry_run_log_title" style="margin:12px 0 4px">运行日志</p>
+      <p class="hint" id="dry_run_log_path">试运行结束后，这里会直接显示本次步骤日志。</p>
+      <pre id="dry_run_log">尚未运行。</pre>
     </div>
 
     <div class="card">
@@ -797,26 +802,46 @@ async function markPurchase(idx) {
     await persistSite(d, "已标记付款关键步", "tip_dry_run");
   } catch (e) { setTip("tip_dry_run", String(e.message||e), false); }
 }
+function showDryRunLog(text, pathText) {
+  const logEl = $("#dry_run_log");
+  if (logEl) logEl.textContent = text || "本次没有返回运行日志。";
+  const pathEl = $("#dry_run_log_path");
+  if (pathEl) pathEl.textContent = pathText || "试运行结束后，这里会直接显示本次步骤日志。";
+}
 async function runDryRun() {
   try {
     if (!currentId) throw new Error("请先选站点");
     const d = collect();
     await persistSite(d, "已保存测试订单", "tip_dry_run");
     setTip("tip_dry_run", "浏览器试运行中，请看弹出的 Chrome…", true);
-    $("#dry_run_log").textContent = "";
+    showDryRunLog("试运行进行中，步骤日志会在结束后显示在这里。", "正在运行…");
     const r = await fetch("/api/sites/"+encodeURIComponent(currentId)+"/dry-run", {
       method: "POST",
       headers: {"Content-Type":"application/json", "x-monitor-token": monitorToken()},
       body: JSON.stringify({order: (d.dry_run||{}).order || {}}),
     });
     const j = await r.json().catch(() => ({}));
-    if (!r.ok) throw new Error(j.detail || j.message || r.statusText);
-    const lines = (j.logs || []).join("\n");
-    $("#dry_run_log").textContent = lines || JSON.stringify(j.summary || {}, null, 2);
-    const pathEl = $("#dry_run_log_path");
-    if (pathEl) pathEl.textContent = j.log_file ? ("试运行日志：" + j.log_file) : "";
+    if (!r.ok) {
+      const detail = j.detail || j.message || r.statusText;
+      showDryRunLog(String(detail), "试运行请求失败");
+      throw new Error(detail);
+    }
+    const lines = Array.isArray(j.logs) ? j.logs.join("\n") : "";
+    const fallback = [
+      (j.ok ? "试运行完成" : "试运行失败") + "：" + (j.message || ""),
+      j.url ? ("当前 URL: " + j.url) : "",
+      j.summary ? JSON.stringify(j.summary, null, 2) : "",
+    ].filter(Boolean).join("\n");
+    const pathBits = [];
+    if (j.log_file) pathBits.push("试运行日志：" + j.log_file);
+    if (j.site_log_file) pathBits.push("站点日志：" + j.site_log_file);
+    showDryRunLog(lines || fallback, pathBits.join(" ｜ ") || "本次接口没有返回日志文件路径");
     setTip("tip_dry_run", (j.ok ? "试运行完成：" : "试运行失败：") + (j.message || "") + (j.url ? "\n当前 URL: "+j.url : ""), !!j.ok);
-  } catch (e) { setTip("tip_dry_run", String(e.message||e), false); }
+  } catch (e) {
+    const msg = String(e.message||e);
+    setTip("tip_dry_run", msg, false);
+    showDryRunLog(msg, "试运行失败");
+  }
 }
 async function stopDryRun() {
   try {

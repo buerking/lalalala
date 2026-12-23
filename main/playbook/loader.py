@@ -44,6 +44,7 @@ def load_site_yaml(site_id: str) -> Tuple[Dict[str, Any], Optional[str]]:
         return {}, err
     out = dict(data or {})
     out.setdefault("id", site_id)
+    _drop_page_title_arrival_collision(out)
     return out, None
 
 
