@@ -374,12 +374,12 @@ async function saveInput(id) {
       await persistSite(d, "已保存", tipId);
       return;
     }
-    const page = String(id).match(/^(chk|pay)_p(\d+)_(id|title|waitload)$/);
+    const page = String(id).match(/^(chk|pay)_p(\d+)_(id|pagetitle|waitload)$/);
     if (page) {
       const stage = page[1] === "chk" ? "check_cart" : "confirm_pay";
       const idx = Number(page[2]);
       ensurePages(d, stage, idx);
-      const key = page[3] === "waitload" ? "wait_after_load_seconds" : page[3];
+      const key = page[3] === "waitload" ? "wait_after_load_seconds" : (page[3] === "pagetitle" ? "title" : page[3]);
       const val = page[3] === "waitload" ? Number(el.value || 0) : el.value;
       if (page[3] === "waitload" && !el.value) delete d[stage].pages[idx].wait_after_load_seconds;
       else d[stage].pages[idx][key] = val;
@@ -454,7 +454,7 @@ function pagesBox(prefix, pages, extraHint) {
       <h3>第 ${i+1} 页</h3>
       <div class="row3">
         ${field("页 id", prefix+"_p"+i+"_id", p.id || ("page"+(i+1)))}
-        ${field("页标题（日志用）", prefix+"_p"+i+"_title", p.title || "")}
+        ${field("页标题（日志用）", prefix+"_p"+i+"_pagetitle", p.title || "")}
         ${field("进入后等待秒", prefix+"_p"+i+"_waitload", p.wait_after_load_seconds || "")}
       </div>
       ${arrivedBox(prefix+"_p"+i, p.arrived, "确认已经到这一页。本页没特征可留空，靠上一页点完自然进入。")}
@@ -483,7 +483,7 @@ function collectPages(prefix) {
     const waitRaw = $("#"+prefix+"_p"+i+"_waitload").value;
     const row = {
       id: $("#"+prefix+"_p"+i+"_id").value || ("page"+(i+1)),
-      title: $("#"+prefix+"_p"+i+"_title").value,
+      title: $("#"+prefix+"_p"+i+"_pagetitle").value,
       arrived: collectArrived(prefix+"_p"+i),
       next_button: readLocBox(stage+".pages."+i+".next_button", {primary:[], fallback:[]}),
       checkboxes: readLocBox(stage+".pages."+i+".checkboxes", []),
@@ -629,7 +629,8 @@ function renderEditor(d) {
         <button type="button" class="ghost" onclick="stopDryRun()">关闭试运行浏览器</button>
       </div>
       <div class="ok-tip" id="tip_dry_run" style="text-align:left; margin-top:8px"></div>
-      <pre id="dry_run_log" style="max-height:240px; margin-top:8px"></pre>
+      <p class="hint" id="dry_run_log_path"></p>
+      <pre id="dry_run_log" style="max-height:360px; margin-top:8px"></pre>
     </div>
 
     <div class="card">
@@ -652,10 +653,12 @@ function csv(id) {
   return ((el && el.value) || "").split(",").map(s => s.trim()).filter(Boolean);
 }
 function collectArrived(prefix) {
+  const titleEl = document.querySelector("textarea#"+prefix+"_title") || $("#"+prefix+"_title");
+  const titleLines = ((titleEl && titleEl.value) || "").split(/\r?\n/).map(s => s.trim()).filter(Boolean);
   return {
     wait_seconds: Number($("#"+prefix+"_wait").value || 20),
     url_contains: lines(prefix+"_url"),
-    title_contains: lines(prefix+"_title"),
+    title_contains: titleLines,
     texts: lines(prefix+"_texts"),
   };
 }
@@ -810,6 +813,8 @@ async function runDryRun() {
     if (!r.ok) throw new Error(j.detail || j.message || r.statusText);
     const lines = (j.logs || []).join("\n");
     $("#dry_run_log").textContent = lines || JSON.stringify(j.summary || {}, null, 2);
+    const pathEl = $("#dry_run_log_path");
+    if (pathEl) pathEl.textContent = j.log_file ? ("试运行日志：" + j.log_file) : "";
     setTip("tip_dry_run", (j.ok ? "试运行完成：" : "试运行失败：") + (j.message || "") + (j.url ? "\n当前 URL: "+j.url : ""), !!j.ok);
   } catch (e) { setTip("tip_dry_run", String(e.message||e), false); }
 }

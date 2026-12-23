@@ -103,7 +103,10 @@ def create_app() -> FastAPI:
         html = playbook_index_file()
         if not html.is_file():
             raise HTTPException(500, "缺少 admin.html")
-        return FileResponse(html)
+        return FileResponse(
+            html,
+            headers={"Cache-Control": "no-store, no-cache, must-revalidate"},
+        )
 
     @app.get("/api/health")
     def health():

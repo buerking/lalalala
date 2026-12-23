@@ -107,20 +107,54 @@ class _MemHandler(logging.Handler):
             pass
 
 
-def _attach_log(buf: List[str]) -> Tuple[logging.Handler, List[logging.Logger]]:
+def _site_log_path(site_id: str, config: Dict[str, Any]) -> str:
+    log_cfg = config.get("logging") or {}
+    log_dir = str(log_cfg.get("log_dir") or "logs")
+    if not Path(log_dir).is_absolute():
+        log_dir = str((_project_root() / log_dir).resolve())
+    log_file = str(log_cfg.get("log_file") or "order_processor.log").strip()
+    base, ext = Path(log_file).stem, Path(log_file).suffix or ".log"
+    return str(Path(log_dir) / ("%s_%s%s" % (base, site_id, ext)))
+
+
+def _attach_log(buf: List[str], site_id: str) -> Tuple[logging.Handler, List[logging.Logger]]:
     handler = _MemHandler(buf)
     handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
     loggers = [
         logging.getLogger("playbook.dry_run"),
         logging.getLogger("playbook"),
+        logging.getLogger("playbook.loader"),
+        logging.getLogger("playbook.verify"),
         logging.getLogger("src.order"),
         logging.getLogger("src.browser"),
+        logging.getLogger("site.%s" % site_id),
     ]
     for lg in loggers:
         lg.addHandler(handler)
         if lg.level == logging.NOTSET or lg.level > logging.INFO:
             lg.setLevel(logging.INFO)
     return handler, loggers
+
+
+def _log_loaded_rules(site_id: str, data: Dict[str, Any]) -> None:
+    log = logging.getLogger("playbook.dry_run")
+    check_pages = ((data.get("check_cart") or {}).get("pages") or []) if isinstance(data.get("check_cart"), dict) else []
+    pay_pages = ((data.get("confirm_pay") or {}).get("pages") or []) if isinstance(data.get("confirm_pay"), dict) else []
+    log.info("dry-run：已加载 site=%s check_cart页数=%s confirm_pay页数=%s", site_id, len(check_pages), len(pay_pages))
+    for stage, pages in (("checkCart", check_pages), ("确认支付", pay_pages)):
+        for i, page in enumerate(pages):
+            if not isinstance(page, dict):
+                continue
+            arr = page.get("arrived") if isinstance(page.get("arrived"), dict) else {}
+            log.info(
+                "dry-run：%s/%s 到达规则 url=%s title=%s texts=%s purchase=%s",
+                stage,
+                page.get("title") or page.get("id") or (i + 1),
+                arr.get("url_contains") or [],
+                arr.get("title_contains") or [],
+                arr.get("texts") or [],
+                bool(page.get("is_purchase")),
+            )
 
 
 def _detach_log(handler: logging.Handler, loggers: List[logging.Logger]) -> None:
@@ -164,13 +198,20 @@ def run_playbook_dry_run(
         raise ValueError(err)
     order = build_dry_run_order(data, order_overrides)
     logs: List[str] = []
-    handler, loggers = _attach_log(logs)
+    handler, loggers = _attach_log(logs, site_id)
     url = ""
     summary: Dict[str, Any] = {}
+    log_file = ""
     try:
         merged = _prepare_config(site_id)
         _ensure_src_importable()
         from src.browser.browser_manager import BrowserManager
+        from src.utils.site_logging import attach_site_file_logger
+
+        attach_site_file_logger(site_id, merged)
+        log_file = _site_log_path(site_id, merged)
+        _log.info("dry-run：开始 site=%s 日志文件=%s", site_id, log_file)
+        _log_loaded_rules(site_id, data)
 
         with _lock:
             bm = _browsers.get(site_id)
@@ -204,8 +245,9 @@ def run_playbook_dry_run(
                 "order_id": order.get("order_id"),
                 "url": (order.get("products") or [{}])[0].get("url"),
             },
-            "logs": logs[-80:],
+            "logs": logs[-300:],
+            "log_file": log_file,
         }
     finally:
+        _log.info("dry-run 结束 site=%s url=%s 日志文件=%s", site_id, url or "-", log_file or "-")
         _detach_log(handler, loggers)
-        _log.info("dry-run 结束 site=%s url=%s", site_id, url or "-")

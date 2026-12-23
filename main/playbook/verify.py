@@ -82,4 +82,7 @@ def wait_arrived(
                 logger.info("playbook：%s 到达校验通过 %s", step_name or "环节", last)
             return True, last
         time.sleep(0.5)
-    return False, "「%s」到达校验失败（%s）" % (step_name or "当前环节", last)
+    expect = "要求 url=%s title=%s texts=%s" % (urls or ["-"], titles or ["-"], texts or ["-"])
+    if logger:
+        logger.error("playbook：%s 到达校验失败 %s %s", step_name or "环节", last, expect)
+    return False, "「%s」到达校验失败（%s；%s）" % (step_name or "当前环节", last, expect)

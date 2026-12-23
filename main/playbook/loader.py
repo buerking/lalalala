@@ -109,12 +109,47 @@ def default_site_template(site_id: str = "new_site") -> Dict[str, Any]:
     return out
 
 
+def _drop_page_title_arrival_collision(payload: Dict[str, Any]) -> None:
+    """旧后台会把「页标题」误写入到达标题。保存时丢掉这种与日志页名完全相同的到达标题。"""
+    for stage_name in ("check_cart", "confirm_pay"):
+        stage = payload.get(stage_name)
+        if not isinstance(stage, dict):
+            continue
+        pages = stage.get("pages")
+        if not isinstance(pages, list):
+            continue
+        for page in pages:
+            if not isinstance(page, dict):
+                continue
+            page_title = str(page.get("title") or "").strip()
+            arrived = page.get("arrived")
+            if not page_title or not isinstance(arrived, dict):
+                continue
+            raw = arrived.get("title_contains")
+            if isinstance(raw, str):
+                titles = [raw] if raw.strip() else []
+            elif isinstance(raw, list):
+                titles = [str(x).strip() for x in raw if str(x).strip()]
+            else:
+                continue
+            cleaned = [x for x in titles if x != page_title]
+            if cleaned != titles:
+                arrived["title_contains"] = cleaned
+                _log.warning(
+                    "playbook：已忽略与页标题相同的到达标题 site stage=%s page=%s title=%s",
+                    stage_name,
+                    page.get("id") or page_title,
+                    page_title,
+                )
+
+
 def save_site_yaml(site_id: str, data: Dict[str, Any]) -> Optional[str]:
     if not is_valid_site_id(site_id):
         return "非法站点 id: %s" % site_id
     payload = dict(data or {})
     payload["id"] = site_id
     payload["adapter"] = "playbook"
+    _drop_page_title_arrival_collision(payload)
     dest = site_yaml_path(site_id)
     try:
         dest.parent.mkdir(parents=True, exist_ok=True)

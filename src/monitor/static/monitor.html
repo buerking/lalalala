@@ -314,7 +314,7 @@
       document.getElementById("tabPlaybook").classList.toggle("active", name === "playbook");
       if (name === "playbook") {
         const fr = document.getElementById("pbFrame");
-        if (!fr.getAttribute("src")) fr.src = "/playbook/";
+        fr.src = "/playbook/?_=" + Date.now();
       }
       if (name === "rakuten") loadSellerRules().catch((e) => toast(e.message, false));
       const want = "#" + name;
