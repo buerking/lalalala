@@ -11,6 +11,7 @@
 
 from __future__ import annotations
 
+import logging
 import os
 import random
 import re
@@ -67,6 +68,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             from src.utils.site_logging import attach_site_file_logger, site_log_path
 
             attach_site_file_logger(site_id, self.config)
+            self.logger.setLevel(logging.INFO)
             self.logger.info("playbook：站点日志已接入 file=%s", site_log_path(site_id, self.config))
         except Exception as e:
             self.logger.warning("playbook：接入站点日志失败: %s", e)
@@ -188,14 +190,14 @@ class PlaybookOrderProcessor(LoggerMixin):
             btn = add_cart.get("button") or inspect.get("buy_button") or inspect.get("add_to_cart_button")
             wait_btn = float(add_cart.get("button_wait_seconds") or 20)
             self.logger.info("playbook：步骤 查找加购/购买按钮 item=%s wait=%s %s", item_id, wait_btn, self._page_state(driver))
-            if find_first(driver, btn, timeout=wait_btn, logger=self.logger) is None:
+            if find_first(driver, btn, timeout=wait_btn, logger=self.logger, what="加购/购买按钮") is None:
                 msg = "未找到加购/购买按钮 item=%s" % item_id
                 self.logger.error("playbook：%s %s", msg, self._page_state(driver))
                 self._fail(order, [msg], "加购")
                 return False, self._summary(order, failure_reason=msg)
             self._pre_click_wait("加入购物车")
             self.logger.info("playbook：步骤 点击加购/购买 item=%s %s", item_id, self._page_state(driver))
-            if not click_first(driver, btn, timeout=5, logger=self.logger):
+            if not click_first(driver, btn, timeout=5, logger=self.logger, what="加购/购买按钮"):
                 msg = "点击加购/购买失败 item=%s" % item_id
                 self.logger.error("playbook：%s %s", msg, self._page_state(driver))
                 self._fail(order, [msg, self._page_state(driver)], "加购")
@@ -492,8 +494,14 @@ class PlaybookOrderProcessor(LoggerMixin):
         self, driver, inspect: Dict[str, Any], product: Dict[str, Any], item_id: str, product_url: str
     ) -> Tuple[Dict[str, Any], str]:
         scrape = inspect.get("scrape") if isinstance(inspect.get("scrape"), dict) else {}
-        if page_has_any_text(driver, list(inspect.get("sold_texts") or [])):
+        self.logger.info("playbook：步骤 检查商品页价格库存 item=%s %s", item_id, self._page_state(driver))
+        sold_texts = list(inspect.get("sold_texts") or [])
+        if sold_texts:
+            self.logger.info("playbook：检查售罄文案 %s", sold_texts)
+        if page_has_any_text(driver, sold_texts):
+            self.logger.error("playbook：商品页出现售罄文案 item=%s %s", item_id, self._page_state(driver))
             return {}, "商品不可购/已售出 item=%s url=%s" % (item_id, product_url)
+        self.logger.info("playbook：开始抓取商品名和价格")
         name = scrape_text(driver, scrape.get("name"), timeout=3, logger=self.logger) if scrape.get("name") else ""
         price = scrape_yen(driver, scrape.get("price"), timeout=3, logger=self.logger)
         if not price:
@@ -540,7 +548,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             go = check_cfg.get("go_checkout_button") or self._stage("cart").get("checkout_button")
             if go:
                 self._pre_click_wait("去结算")
-                if not click_first(driver, go, timeout=8, logger=self.logger):
+                if not click_first(driver, go, timeout=8, logger=self.logger, what="去结算按钮"):
                     return "多品：未能从购物车点到结算页"
             return ""
         return "未知的 check_cart 来源: %s（single_from/multi_from 用 next_page / cart / checkout）" % from_page
@@ -596,10 +604,26 @@ class PlaybookOrderProcessor(LoggerMixin):
             time.sleep(float(wait_load or 1.2))
             self._dismiss_modals(driver, page if page.get("modal_ok") else stage)
             if need_arrived(page):
+                arrived = dict(page.get("arrived") or {})
+                page_title = str(page.get("title") or "").strip()
+                raw_titles = arrived.get("title_contains") or []
+                if isinstance(raw_titles, str):
+                    raw_titles = [raw_titles]
+                titles = [str(x).strip() for x in raw_titles if str(x).strip()]
+                if page_title:
+                    kept = [x for x in titles if x != page_title]
+                    if kept != titles:
+                        self.logger.warning(
+                            "playbook：%s/%s 忽略与页标题相同的到达标题 %s",
+                            stage_name,
+                            name,
+                            page_title,
+                        )
+                        arrived["title_contains"] = kept
                 ok_arr, arr_msg = wait_arrived(
                     driver,
-                    page.get("arrived"),
-                    timeout=float((page.get("arrived") or {}).get("wait_seconds") or 20),
+                    arrived,
+                    timeout=float(arrived.get("wait_seconds") or 20),
                     item_id=item_id,
                     logger=self.logger,
                     step_name="%s/%s" % (stage_name, name),
@@ -627,7 +651,7 @@ class PlaybookOrderProcessor(LoggerMixin):
                 bag["_dry_run_stop_url"] = getattr(driver, "current_url", "") or ""
                 if not has_action(nxt):
                     return "dry-run：付款页「%s」未配置下一步按钮" % name, bag
-                el = find_first(driver, nxt, timeout=8, logger=self.logger)
+                el = find_first(driver, nxt, timeout=8, logger=self.logger, what="%s/%s 付款按钮" % (stage_name, name))
                 bag["_dry_run_button_found"] = el is not None
                 if el is None:
                     return (
@@ -651,7 +675,7 @@ class PlaybookOrderProcessor(LoggerMixin):
                 continue
             self._pre_click_wait("%s/%s" % (stage_name, name))
             self.logger.info("playbook：点击下一步 %s/%s %s", stage_name, name, self._page_state(driver))
-            if not click_first(driver, nxt, timeout=8, logger=self.logger):
+            if not click_first(driver, nxt, timeout=8, logger=self.logger, what="%s/%s 下一步按钮" % (stage_name, name)):
                 self.logger.error("playbook：%s/%s 点击下一步失败 %s", stage_name, name, self._page_state(driver))
                 return "「%s/%s」点击下一步失败" % (stage_name, name), bag
             self.logger.info("playbook：已点击下一步 %s/%s", stage_name, name)
@@ -882,7 +906,7 @@ class PlaybookOrderProcessor(LoggerMixin):
         if not modal:
             return
         for _ in range(3):
-            if click_first(driver, modal, timeout=2.0, logger=self.logger):
+            if click_first(driver, modal, timeout=2.0, logger=self.logger, what="弹窗确认按钮"):
                 time.sleep(0.5)
             else:
                 break

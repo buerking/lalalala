@@ -89,11 +89,16 @@ def scrape_text(driver, spec: Any, *, root=None, timeout: float = 3.0, logger=No
     loc = cfg.get("locators") or spec
     if not loc:
         return ""
-    el = find_first(driver, loc, timeout=timeout, logger=logger, root=root)
+    el = find_first(driver, loc, timeout=timeout, logger=logger, root=root, what="抓取字段")
     if el is None:
+        if logger:
+            logger.warning("playbook：抓取字段未找到选择器")
         return ""
     raw = read_element(el, source=str(cfg.get("source") or "text"), attr=str(cfg.get("attr") or ""))
-    return apply_regex(raw, str(cfg.get("regex") or ""), cfg.get("group", 1))
+    text = apply_regex(raw, str(cfg.get("regex") or ""), cfg.get("group", 1))
+    if logger:
+        logger.info("playbook：抓取字段成功 raw=%s value=%s", (raw or "")[:80], (text or "")[:80])
+    return text
 
 
 def scrape_yen(driver, spec: Any, *, root=None, timeout: float = 3.0, logger=None) -> Optional[int]:

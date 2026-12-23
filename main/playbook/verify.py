@@ -70,6 +70,18 @@ def wait_arrived(
     timeout = float(spec.get("wait_seconds") or timeout or 20)
     deadline = time.time() + max(1.0, timeout)
     last = ""
+    last_detail = ""
+    if logger:
+        logger.info(
+            "playbook：开始到达校验 步骤=%s 等待=%.1fs 要求 url=%s title=%s texts=%s 当前 url=%s title=%s",
+            step_name or "环节",
+            timeout,
+            urls or ["-"],
+            titles or ["-"],
+            texts or ["-"],
+            current_url(driver),
+            page_title(driver),
+        )
     while time.time() < deadline:
         cur = current_url(driver)
         title = page_title(driver)
@@ -77,6 +89,7 @@ def wait_arrived(
         title_ok = (not titles) or any(n in title for n in titles)
         text_ok = (not texts) or page_has_any_text(driver, texts)
         last = "url=%s title=%s" % (cur, title)
+        last_detail = "url_ok=%s title_ok=%s text_ok=%s" % (url_ok, title_ok, text_ok)
         if url_ok and title_ok and text_ok:
             if logger:
                 logger.info("playbook：%s 到达校验通过 %s", step_name or "环节", last)
@@ -84,5 +97,17 @@ def wait_arrived(
         time.sleep(0.5)
     expect = "要求 url=%s title=%s texts=%s" % (urls or ["-"], titles or ["-"], texts or ["-"])
     if logger:
-        logger.error("playbook：%s 到达校验失败 %s %s", step_name or "环节", last, expect)
+        logger.error(
+            "playbook：%s 到达校验失败 %s %s %s",
+            step_name or "环节",
+            last,
+            last_detail,
+            expect,
+        )
+        if urls and not any(n in current_url(driver) for n in urls):
+            logger.error("playbook：%s URL 未命中 当前=%s 要求包含=%s", step_name or "环节", current_url(driver), urls)
+        if titles and not any(n in page_title(driver) for n in titles):
+            logger.error("playbook：%s 标题未命中 当前=%s 要求包含=%s", step_name or "环节", page_title(driver), titles)
+        if texts and not page_has_any_text(driver, texts):
+            logger.error("playbook：%s 文案未命中 要求包含=%s", step_name or "环节", texts)
     return False, "「%s」到达校验失败（%s；%s）" % (step_name or "当前环节", last, expect)

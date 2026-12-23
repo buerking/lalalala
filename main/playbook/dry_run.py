@@ -183,6 +183,7 @@ def run_playbook_dry_run(
         attach_site_file_logger(site_id, merged)
         log_file = site_log_path(site_id, merged)
         logger = _dry_run_logger(merged)
+        logger.setLevel(logging.INFO)
         logger.info("dry-run：开始 site=%s 日志文件=%s", site_id, log_file)
         _log_loaded_rules(logger, site_id, data)
 

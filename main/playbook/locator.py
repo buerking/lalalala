@@ -84,10 +84,11 @@ def to_selenium(loc: Dict[str, Any]) -> Optional[Tuple[str, str]]:
                 % (_xp_lit(value), _xp_lit(value), _xp_lit(value))
             )
         else:
+            lit = _xp_lit(value)
             xp = (
-                "//*[contains(normalize-space(), %s)] | "
+                "//*[contains(normalize-space(), %s) and not(.//*[contains(normalize-space(), %s)])] | "
                 "//*[contains(@value, %s)] | //*[contains(@aria-label, %s)]"
-                % (_xp_lit(value), _xp_lit(value), _xp_lit(value))
+                % (lit, lit, lit, lit)
             )
         return By.XPATH, xp
     if by in ("aria", "aria_label"):
@@ -112,6 +113,55 @@ def _xp_lit(s: str) -> str:
     return "concat(%s)" % ", \"'\", ".join("'%s'" % p for p in parts)
 
 
+def describe_locator(loc: Dict[str, Any]) -> str:
+    src = str(loc.get("_src") or "primary")
+    by = str(loc.get("by") or "css")
+    value = str(loc.get("value") or "")
+    exact = " exact" if loc.get("exact") else ""
+    return "%s %s=%s%s" % (src, by, value, exact)
+
+
+def describe_group(group: Any) -> str:
+    locs = [describe_locator(x) for x in iter_locators(group)]
+    return " | ".join(locs) if locs else "(未配置选择器)"
+
+
+def _page_brief(driver) -> str:
+    try:
+        return "url=%s title=%s" % ((driver.current_url or "").strip(), (driver.title or "").strip())
+    except Exception:
+        return "url=- title=-"
+
+
+def _el_brief(el: WebElement) -> str:
+    try:
+        tag = el.tag_name or ""
+    except Exception:
+        tag = ""
+    try:
+        text = " ".join((el.text or "").split())[:40]
+    except Exception:
+        text = ""
+    try:
+        displayed = el.is_displayed()
+    except Exception:
+        displayed = "?"
+    try:
+        enabled = el.is_enabled()
+    except Exception:
+        enabled = "?"
+    return "tag=%s text=%s displayed=%s enabled=%s" % (tag or "-", text or "-", displayed, enabled)
+
+
+def _log(logger, level: str, msg: str, *args) -> None:
+    if not logger:
+        return
+    try:
+        getattr(logger, level)(msg, *args)
+    except Exception:
+        pass
+
+
 def find_first(
     driver,
     group: Any,
@@ -120,42 +170,76 @@ def find_first(
     logger=None,
     clickable: bool = False,
     root=None,
+    what: str = "",
 ) -> Optional[WebElement]:
     """按 primary → fallback 依次找，超时均分到各条。哈希 class 直接跳过。"""
     locs = [x for x in iter_locators(group)]
+    label = what or "元素"
     if not locs:
+        _log(logger, "warning", "playbook：查找%s 失败，未配置选择器 %s", label, _page_brief(driver))
         return None
     ctx = root if root is not None else driver
     deadline = time.time() + max(0.2, float(timeout))
-    last_note = ""
+    _log(
+        logger,
+        "info",
+        "playbook：开始查找%s timeout=%.1fs clickable=%s 选择器=[%s] %s",
+        label,
+        float(timeout),
+        clickable,
+        describe_group(group),
+        _page_brief(driver),
+    )
+    seen = {}
     while time.time() < deadline:
         for loc in locs:
+            key = describe_locator(loc)
             if is_hashed_class_locator(loc):
-                last_note = "跳过哈希 class: %s" % loc.get("value")
+                seen[key] = "跳过哈希 class"
                 continue
             pair = to_selenium(loc)
             if not pair:
+                seen[key] = "选择器无法转换"
                 continue
             by, value = pair
             try:
                 els = ctx.find_elements(by, value)
             except Exception as e:
-                last_note = "%s" % e
+                seen[key] = "查找异常 %s" % e
                 continue
+            if not els:
+                seen[key] = "匹配 0 个"
+                continue
+            usable = 0
             for el in els:
                 try:
-                    if clickable and not el.is_enabled():
+                    tag = (el.tag_name or "").strip().lower()
+                    if tag in ("html", "body"):
                         continue
-                    if el.is_displayed() or clickable or root is not None:
+                    displayed = bool(el.is_displayed())
+                    enabled = bool(el.is_enabled())
+                    if clickable and not enabled:
+                        continue
+                    if displayed or clickable or root is not None:
+                        usable += 1
+                        _log(
+                            logger,
+                            "info",
+                            "playbook：找到%s 选择器=[%s] 匹配=%s %s %s",
+                            label,
+                            key,
+                            len(els),
+                            _el_brief(el),
+                            _page_brief(driver),
+                        )
                         return el
                 except Exception:
                     continue
+            seen[key] = "匹配 %s 个，但没有可点/可见元素 usable=%s" % (len(els), usable)
         time.sleep(0.25)
-    if logger and last_note:
-        try:
-            logger.debug("定位未命中: %s", last_note)
-        except Exception:
-            pass
+    for key, note in seen.items():
+        _log(logger, "warning", "playbook：未找到%s 选择器=[%s] 结果=%s", label, key, note)
+    _log(logger, "error", "playbook：查找%s 超时 %s", label, _page_brief(driver))
     return None
 
 
@@ -204,11 +288,13 @@ def read_element(el: WebElement, *, source: str = "text", attr: str = "") -> str
         return ""
 
 
-def click_first(driver, group: Any, *, timeout: float = 6.0, logger=None, root=None) -> bool:
+def click_first(driver, group: Any, *, timeout: float = 6.0, logger=None, root=None, what: str = "") -> bool:
+    label = what or "元素"
     el = find_first(
-        driver, group, timeout=timeout, logger=logger, clickable=True, root=root
+        driver, group, timeout=timeout, logger=logger, clickable=True, root=root, what=label
     )
     if el is None:
+        _log(logger, "error", "playbook：点击%s 失败，按钮未找到 %s", label, _page_brief(driver))
         return False
     try:
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
@@ -216,12 +302,16 @@ def click_first(driver, group: Any, *, timeout: float = 6.0, logger=None, root=N
         pass
     try:
         el.click()
+        _log(logger, "info", "playbook：已点击%s 方式=element.click %s %s", label, _el_brief(el), _page_brief(driver))
         return True
-    except Exception:
+    except Exception as e:
+        _log(logger, "warning", "playbook：点击%s 的 element.click 失败，改用 JS click：%s", label, e)
         try:
             driver.execute_script("arguments[0].click();", el)
+            _log(logger, "info", "playbook：已点击%s 方式=js.click %s", label, _page_brief(driver))
             return True
-        except Exception:
+        except Exception as e2:
+            _log(logger, "error", "playbook：点击%s 失败 JS click 也失败：%s %s", label, e2, _page_brief(driver))
             return False
 
 

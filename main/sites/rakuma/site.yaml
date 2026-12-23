@@ -160,22 +160,34 @@ check_cart:
   collect:
     price:
       primary:
+      - by: xpath
+        value: //div[contains(@class,'row')][./div[normalize-space()='支払金額']]/div[contains(@class,'right-align')]
+      fallback:
       - by: text
         value: 支払金額
       regex: ([0-9,]+)
     total:
       primary:
+      - by: xpath
+        value: //div[contains(@class,'row')][./div[normalize-space()='支払金額']]/div[contains(@class,'right-align')]
+      fallback:
       - by: text
         value: 支払金額
       regex: ([0-9,]+)
   extract:
     price:
       primary:
+      - by: xpath
+        value: //div[contains(@class,'row')][./div[normalize-space()='支払金額']]/div[contains(@class,'right-align')]
+      fallback:
       - by: text
         value: 支払金額
       regex: ([0-9,]+)
     total:
       primary:
+      - by: xpath
+        value: //div[contains(@class,'row')][./div[normalize-space()='支払金額']]/div[contains(@class,'right-align')]
+      fallback:
       - by: text
         value: 支払金額
       regex: ([0-9,]+)
@@ -240,7 +252,10 @@ confirm_pay:
       primary:
       - by: xpath
         value: //button[contains(@class,'payment-arr')][.//*[normalize-space()='クレジットカード']]
-      fallback: []
+      fallback:
+      - by: text
+        value: クレジットカード
+        exact: true
   - id: pay_card
     title: 使用上次的卡
     arrived:
@@ -263,7 +278,6 @@ confirm_pay:
       wait_seconds: 25
       url_contains:
       - method=re_card_v2
-      - /purchase/direct_payment
       title_contains: []
       texts:
       - 購入内容を確認する

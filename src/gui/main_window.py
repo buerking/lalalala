@@ -369,7 +369,10 @@ class MainWindow:
                 r = tab["runner"]
                 h = GuiLogHandler(tab["log_text"], auto_scroll)
                 h.setFormatter(fmt)
-                logging.getLogger(f"site.{r.site_id}").addHandler(h)
+                h.setLevel(logging.INFO)
+                site_logger = logging.getLogger(f"site.{r.site_id}")
+                site_logger.setLevel(logging.INFO)
+                site_logger.addHandler(h)
         else:
             if self.log_text is None:
                 return
