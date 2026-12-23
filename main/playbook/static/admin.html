@@ -808,13 +808,29 @@ function showDryRunLog(text, pathText) {
   const pathEl = $("#dry_run_log_path");
   if (pathEl) pathEl.textContent = pathText || "试运行结束后，这里会直接显示本次步骤日志。";
 }
+async function loadSiteLogs(fallbackText) {
+  if (!currentId) return false;
+  try {
+    const lg = await api("/api/sites/"+encodeURIComponent(currentId)+"/logs");
+    const lines = Array.isArray(lg.logs) ? lg.logs : [];
+    if (lines.length) {
+      showDryRunLog(lines.join("\n"), lg.log_file ? ("站点日志：" + lg.log_file) : "");
+      return true;
+    }
+    showDryRunLog(fallbackText || "站点日志文件还是空的。", lg.log_file ? ("站点日志：" + lg.log_file) : "未找到站点日志文件");
+    return false;
+  } catch (e) {
+    if (fallbackText) showDryRunLog(fallbackText, "读取站点日志失败：" + String(e.message||e));
+    return false;
+  }
+}
 async function runDryRun() {
   try {
     if (!currentId) throw new Error("请先选站点");
     const d = collect();
     await persistSite(d, "已保存测试订单", "tip_dry_run");
     setTip("tip_dry_run", "浏览器试运行中，请看弹出的 Chrome…", true);
-    showDryRunLog("试运行进行中，步骤日志会在结束后显示在这里。", "正在运行…");
+    showDryRunLog("试运行进行中，结束后会读取站点日志文件并显示在这里。", "正在运行…");
     const r = await fetch("/api/sites/"+encodeURIComponent(currentId)+"/dry-run", {
       method: "POST",
       headers: {"Content-Type":"application/json", "x-monitor-token": monitorToken()},
@@ -823,24 +839,24 @@ async function runDryRun() {
     const j = await r.json().catch(() => ({}));
     if (!r.ok) {
       const detail = j.detail || j.message || r.statusText;
-      showDryRunLog(String(detail), "试运行请求失败");
+      await loadSiteLogs(String(detail));
       throw new Error(detail);
     }
-    const lines = Array.isArray(j.logs) ? j.logs.join("\n") : "";
-    const fallback = [
-      (j.ok ? "试运行完成" : "试运行失败") + "：" + (j.message || ""),
-      j.url ? ("当前 URL: " + j.url) : "",
-      j.summary ? JSON.stringify(j.summary, null, 2) : "",
-    ].filter(Boolean).join("\n");
-    const pathBits = [];
-    if (j.log_file) pathBits.push("试运行日志：" + j.log_file);
-    if (j.site_log_file) pathBits.push("站点日志：" + j.site_log_file);
-    showDryRunLog(lines || fallback, pathBits.join(" ｜ ") || "本次接口没有返回日志文件路径");
+    const fallback = Array.isArray(j.logs) && j.logs.length
+      ? j.logs.join("\n")
+      : [
+          (j.ok ? "试运行完成" : "试运行失败") + "：" + (j.message || ""),
+          j.url ? ("当前 URL: " + j.url) : "",
+        ].filter(Boolean).join("\n");
+    const loaded = await loadSiteLogs(fallback);
+    if (!loaded && fallback) {
+      showDryRunLog(fallback, j.log_file || j.site_log_file ? ("站点日志：" + (j.site_log_file || j.log_file)) : "");
+    }
     setTip("tip_dry_run", (j.ok ? "试运行完成：" : "试运行失败：") + (j.message || "") + (j.url ? "\n当前 URL: "+j.url : ""), !!j.ok);
   } catch (e) {
     const msg = String(e.message||e);
     setTip("tip_dry_run", msg, false);
-    showDryRunLog(msg, "试运行失败");
+    await loadSiteLogs(msg);
   }
 }
 async function stopDryRun() {

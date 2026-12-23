@@ -14,6 +14,45 @@ def _project_root() -> Path:
     return Path(__file__).resolve().parent.parent.parent
 
 
+def site_log_path(site_id: str, config: Dict[str, Any]) -> str:
+    """与 attach_site_file_logger 使用同一路径：logs/order_processor_{site_id}.log。"""
+    log_cfg = config.get("logging") or {}
+    log_dir = log_cfg.get("log_dir", "logs")
+    if not os.path.isabs(log_dir):
+        log_dir = str((_project_root() / log_dir).resolve())
+    log_file = (log_cfg.get("log_file") or "order_processor.log").strip()
+    base, ext = os.path.splitext(log_file)
+    if not ext:
+        ext = ".log"
+    return os.path.join(log_dir, f"{base}_{site_id}{ext}")
+
+
+def flush_site_logger(site_id: str) -> None:
+    log = logging.getLogger(f"site.{site_id}")
+    for h in log.handlers:
+        try:
+            h.flush()
+        except Exception:
+            pass
+
+
+def read_site_log_tail(site_id: str, config: Dict[str, Any], max_lines: int = 400) -> Dict[str, Any]:
+    path = site_log_path(site_id, config)
+    flush_site_logger(site_id)
+    lines: list = []
+    if os.path.isfile(path):
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read().splitlines()
+        except Exception as e:
+            lines = ["读取站点日志失败: %s" % e]
+    return {
+        "log_file": path,
+        "exists": os.path.isfile(path),
+        "logs": lines[-max(1, int(max_lines or 400)):],
+    }
+
+
 def attach_site_file_logger(site_id: str, config: Dict[str, Any]) -> logging.Logger:
     """
     为 logging.getLogger(f"site.{site_id}") 附加轮转文件 Handler（若尚未附加）。
@@ -28,17 +67,8 @@ def attach_site_file_logger(site_id: str, config: Dict[str, Any]) -> logging.Log
             return log
 
     log_cfg = config.get("logging") or {}
-    log_dir = log_cfg.get("log_dir", "logs")
-    if not os.path.isabs(log_dir):
-        log_dir = str((_project_root() / log_dir).resolve())
-    os.makedirs(log_dir, exist_ok=True)
-
-    log_file = (log_cfg.get("log_file") or "order_processor.log").strip()
-    base, ext = os.path.splitext(log_file)
-    if not ext:
-        ext = ".log"
-    file_name = f"{base}_{site_id}{ext}"
-    log_path = os.path.join(log_dir, file_name)
+    log_path = site_log_path(site_id, config)
+    os.makedirs(os.path.dirname(log_path), exist_ok=True)
 
     fh = RotatingFileHandler(
         log_path,

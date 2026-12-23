@@ -7,7 +7,7 @@ import logging
 import sys
 import threading
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional
 
 _log = logging.getLogger("playbook.dry_run")
 _lock = threading.Lock()
@@ -86,6 +86,7 @@ def _prepare_config(site_id: str) -> Dict[str, Any]:
     merged["browser"] = browser
     merged["_playbook_dry_run"] = True
     merged["_dry_run_mock"] = True
+    merged["_log_namespace"] = site_id
     dev = dict(merged.get("dev_test") or {})
     dev["enabled"] = True
     dev["stop_before_purchase"] = True
@@ -95,74 +96,28 @@ def _prepare_config(site_id: str) -> Dict[str, Any]:
     return merged
 
 
-class _MemHandler(logging.Handler):
-    def __init__(self, buf: List[str]):
-        super().__init__()
-        self.buf = buf
+def _dry_run_logger(config: Dict[str, Any]) -> logging.Logger:
+    """与正常下单相同：有 _log_namespace 时写入 site.{id}。"""
+    from src.utils.logger import LoggerMixin
 
-    def emit(self, record: logging.LogRecord) -> None:
-        try:
-            self.buf.append(self.format(record))
-        except Exception:
-            pass
+    class _Holder(LoggerMixin):
+        pass
 
-
-def _site_log_path(site_id: str, config: Dict[str, Any]) -> str:
-    log_cfg = config.get("logging") or {}
-    log_dir = str(log_cfg.get("log_dir") or "logs")
-    if not Path(log_dir).is_absolute():
-        log_dir = str((_project_root() / log_dir).resolve())
-    log_file = str(log_cfg.get("log_file") or "order_processor.log").strip()
-    base, ext = Path(log_file).stem, Path(log_file).suffix or ".log"
-    return str(Path(log_dir) / ("%s_%s%s" % (base, site_id, ext)))
+    holder = _Holder()
+    holder.config = config
+    return holder.logger
 
 
-def _dry_run_log_path(site_id: str) -> str:
-    log_dir = _project_root() / "logs"
-    log_dir.mkdir(parents=True, exist_ok=True)
-    return str(log_dir / ("dry_run_%s.log" % site_id))
-
-
-def _attach_log(buf: List[str], site_id: str) -> Tuple[logging.Handler, List[logging.Logger]]:
-    handler = _MemHandler(buf)
-    handler.setFormatter(logging.Formatter("%(asctime)s - %(name)s - %(levelname)s - %(message)s"))
-    loggers = [
-        logging.getLogger("playbook.dry_run"),
-        logging.getLogger("playbook"),
-        logging.getLogger("playbook.loader"),
-        logging.getLogger("playbook.verify"),
-        logging.getLogger("playbook.processor"),
-        logging.getLogger("PlaybookOrderProcessor"),
-        logging.getLogger("BrowserManager"),
-        logging.getLogger("src.order"),
-        logging.getLogger("src.browser"),
-        logging.getLogger("site.%s" % site_id),
-    ]
-    for lg in loggers:
-        lg.addHandler(handler)
-        if lg.level == logging.NOTSET or lg.level > logging.INFO:
-            lg.setLevel(logging.INFO)
-    return handler, loggers
-
-
-def _write_dry_run_log(path: str, lines: List[str]) -> None:
-    try:
-        Path(path).write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
-    except Exception:
-        _log.exception("dry-run：写入试运行日志失败 path=%s", path)
-
-
-def _log_loaded_rules(site_id: str, data: Dict[str, Any]) -> None:
-    log = logging.getLogger("playbook.dry_run")
+def _log_loaded_rules(logger: logging.Logger, site_id: str, data: Dict[str, Any]) -> None:
     check_pages = ((data.get("check_cart") or {}).get("pages") or []) if isinstance(data.get("check_cart"), dict) else []
     pay_pages = ((data.get("confirm_pay") or {}).get("pages") or []) if isinstance(data.get("confirm_pay"), dict) else []
-    log.info("dry-run：已加载 site=%s check_cart页数=%s confirm_pay页数=%s", site_id, len(check_pages), len(pay_pages))
+    logger.info("dry-run：已加载 site=%s check_cart页数=%s confirm_pay页数=%s", site_id, len(check_pages), len(pay_pages))
     for stage, pages in (("checkCart", check_pages), ("确认支付", pay_pages)):
         for i, page in enumerate(pages):
             if not isinstance(page, dict):
                 continue
             arr = page.get("arrived") if isinstance(page.get("arrived"), dict) else {}
-            log.info(
+            logger.info(
                 "dry-run：%s/%s 到达规则 url=%s title=%s texts=%s purchase=%s",
                 stage,
                 page.get("title") or page.get("id") or (i + 1),
@@ -171,14 +126,6 @@ def _log_loaded_rules(site_id: str, data: Dict[str, Any]) -> None:
                 arr.get("texts") or [],
                 bool(page.get("is_purchase")),
             )
-
-
-def _detach_log(handler: logging.Handler, loggers: List[logging.Logger]) -> None:
-    for lg in loggers:
-        try:
-            lg.removeHandler(handler)
-        except Exception:
-            pass
 
 
 def _browser_alive(manager) -> bool:
@@ -203,6 +150,14 @@ def stop_dry_run_browser(site_id: str) -> str:
     return "已关闭试运行浏览器"
 
 
+def read_dry_run_logs(site_id: str, max_lines: int = 400) -> Dict[str, Any]:
+    _ensure_src_importable()
+    from src.utils.site_logging import read_site_log_tail
+
+    merged = _prepare_config(site_id)
+    return read_site_log_tail(site_id, merged, max_lines=max_lines)
+
+
 def run_playbook_dry_run(
     site_id: str, order_overrides: Optional[Dict[str, Any]] = None
 ) -> Dict[str, Any]:
@@ -213,24 +168,23 @@ def run_playbook_dry_run(
     if err:
         raise ValueError(err)
     order = build_dry_run_order(data, order_overrides)
-    logs: List[str] = []
-    handler, loggers = _attach_log(logs, site_id)
     url = ""
     summary: Dict[str, Any] = {}
     log_file = ""
-    dry_log_file = _dry_run_log_path(site_id)
     ok = False
     message = "试运行失败"
+    logger = _log
     try:
         merged = _prepare_config(site_id)
         _ensure_src_importable()
         from src.browser.browser_manager import BrowserManager
-        from src.utils.site_logging import attach_site_file_logger
+        from src.utils.site_logging import attach_site_file_logger, site_log_path
 
         attach_site_file_logger(site_id, merged)
-        log_file = _site_log_path(site_id, merged)
-        _log.info("dry-run：开始 site=%s 站点日志=%s 试运行日志=%s", site_id, log_file, dry_log_file)
-        _log_loaded_rules(site_id, data)
+        log_file = site_log_path(site_id, merged)
+        logger = _dry_run_logger(merged)
+        logger.info("dry-run：开始 site=%s 日志文件=%s", site_id, log_file)
+        _log_loaded_rules(logger, site_id, data)
 
         with _lock:
             bm = _browsers.get(site_id)
@@ -259,17 +213,23 @@ def run_playbook_dry_run(
     except Exception as e:
         ok = False
         message = str(e)
-        _log.exception("dry-run 异常 site=%s", site_id)
+        logger.exception("dry-run 异常 site=%s", site_id)
         summary = {"failure_reason": message}
     finally:
-        _log.info("dry-run 结束 site=%s ok=%s url=%s message=%s", site_id, ok, url or "-", message)
-        if not logs:
-            logs.append("dry-run：本次没有捕获到步骤日志")
-        logs.append("dry-run 结果：%s" % message)
-        if url:
-            logs.append("dry-run 当前 URL：%s" % url)
-        _write_dry_run_log(dry_log_file, logs)
-        _detach_log(handler, loggers)
+        logger.info("dry-run 结束 site=%s ok=%s url=%s message=%s", site_id, ok, url or "-", message)
+
+    logs: List[str] = []
+    try:
+        tail = read_dry_run_logs(site_id)
+        log_file = str(tail.get("log_file") or log_file)
+        logs = list(tail.get("logs") or [])
+    except Exception as e:
+        logs = ["读取站点日志失败: %s" % e]
+    if not logs:
+        logs = [
+            "dry-run 结果：%s" % message,
+            "站点日志文件尚未生成：%s" % (log_file or "-"),
+        ]
     return {
         "ok": bool(ok),
         "message": message,
@@ -279,7 +239,7 @@ def run_playbook_dry_run(
             "order_id": order.get("order_id"),
             "url": (order.get("products") or [{}])[0].get("url"),
         },
-        "logs": logs[-300:],
-        "log_file": dry_log_file,
+        "logs": logs,
+        "log_file": log_file,
         "site_log_file": log_file,
     }

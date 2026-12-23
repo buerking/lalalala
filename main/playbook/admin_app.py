@@ -109,6 +109,17 @@ def register_playbook_api(app: FastAPI) -> None:
     def api_template_compat():
         return {"data": default_site_template("new_site")}
 
+    @app.get("/api/sites/{site_id}/logs")
+    def api_site_logs(site_id: str):
+        if not is_valid_site_id(site_id):
+            raise HTTPException(400, "非法站点 id")
+        from playbook.dry_run import read_dry_run_logs
+
+        try:
+            return read_dry_run_logs(site_id)
+        except Exception as e:
+            raise HTTPException(500, str(e))
+
     @app.post("/api/sites/{site_id}/dry-run")
     def api_dry_run(site_id: str, body: Optional[DryRunPayload] = None):
         if not is_valid_site_id(site_id):
