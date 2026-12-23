@@ -53,6 +53,29 @@ class PlaybookOrderProcessor(LoggerMixin):
         self.pb: Dict[str, Any] = config.get("_playbook") if isinstance(config.get("_playbook"), dict) else {}
         self.ticket_creator = TicketCreator(config)
         self.feishu_notifier = FeishuNotifier(config)
+        self._attach_site_log()
+
+    def _site_id(self) -> str:
+        site = self.config.get("_site") if isinstance(self.config.get("_site"), dict) else {}
+        return str(site.get("id") or self.config.get("_log_namespace") or "").strip()
+
+    def _attach_site_log(self) -> None:
+        site_id = self._site_id()
+        if not site_id:
+            return
+        try:
+            from src.utils.site_logging import attach_site_file_logger, site_log_path
+
+            attach_site_file_logger(site_id, self.config)
+            self.logger.info("playbook：站点日志已接入 file=%s", site_log_path(site_id, self.config))
+        except Exception as e:
+            self.logger.warning("playbook：接入站点日志失败: %s", e)
+
+    def _page_state(self, driver) -> str:
+        try:
+            return "url=%s title=%s" % ((driver.current_url or "").strip(), (driver.title or "").strip())
+        except Exception:
+            return "url=- title=-"
 
     def _stage(self, name: str) -> Dict[str, Any]:
         raw = self.pb.get(name)
@@ -73,7 +96,12 @@ class PlaybookOrderProcessor(LoggerMixin):
             return False, self._summary(order, failure_reason=msg)
 
         products: List[Dict[str, Any]] = list(order.get("products") or [])
-        self.logger.info("playbook：开始订单 %s，商品数 %s", order_id, len(products))
+        self.logger.info(
+            "playbook：开始订单 %s，商品数 %s dry_run=%s",
+            order_id,
+            len(products),
+            self._is_dry_run(),
+        )
         if not products:
             return False, self._summary(order, failure_reason="订单无商品")
 
@@ -83,6 +111,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             products = products[:1]
 
         try:
+            self.logger.info("playbook：步骤 登录检查")
             self._maybe_login()
         except Exception as e:
             self._fail(order, ["登录失败: %s" % e], "登录")
@@ -121,8 +150,10 @@ class PlaybookOrderProcessor(LoggerMixin):
                 self._fail(order, [msg], "价格库存")
                 return False, self._summary(order, failure_reason=msg)
 
+            self.logger.info("playbook：步骤 打开商品页 item=%s url=%s", item_id, product_url)
             sold = self._detect_sold_via_api(item_id, product_url)
             if sold:
+                self.logger.warning("playbook：商品接口判定不可买 item=%s reason=%s", item_id, sold)
                 self._fail(order, [sold], "价格库存")
                 return False, self._summary(order, failure_reason=sold)
 
@@ -133,6 +164,7 @@ class PlaybookOrderProcessor(LoggerMixin):
                 self._fail(order, [msg], "价格库存")
                 return False, self._summary(order, failure_reason=msg)
             time.sleep(float(inspect.get("wait_after_load_seconds") or 2))
+            self.logger.info("playbook：商品页已打开 %s", self._page_state(driver))
 
             info, err = self._inspect_price_stock(driver, inspect, product, item_id, product_url)
             if err:
@@ -155,17 +187,22 @@ class PlaybookOrderProcessor(LoggerMixin):
 
             btn = add_cart.get("button") or inspect.get("buy_button") or inspect.get("add_to_cart_button")
             wait_btn = float(add_cart.get("button_wait_seconds") or 20)
+            self.logger.info("playbook：步骤 查找加购/购买按钮 item=%s wait=%s %s", item_id, wait_btn, self._page_state(driver))
             if find_first(driver, btn, timeout=wait_btn, logger=self.logger) is None:
                 msg = "未找到加购/购买按钮 item=%s" % item_id
+                self.logger.error("playbook：%s %s", msg, self._page_state(driver))
                 self._fail(order, [msg], "加购")
                 return False, self._summary(order, failure_reason=msg)
             self._pre_click_wait("加入购物车")
+            self.logger.info("playbook：步骤 点击加购/购买 item=%s %s", item_id, self._page_state(driver))
             if not click_first(driver, btn, timeout=5, logger=self.logger):
                 msg = "点击加购/购买失败 item=%s" % item_id
-                self._fail(order, [msg], "加购")
+                self.logger.error("playbook：%s %s", msg, self._page_state(driver))
+                self._fail(order, [msg, self._page_state(driver)], "加购")
                 return False, self._summary(order, failure_reason=msg)
             time.sleep(float(add_cart.get("wait_after_click_seconds") or 2))
             self._dismiss_modals(driver, add_cart)
+            self.logger.info("playbook：加购/购买已点击 %s", self._page_state(driver))
 
             ok_arr, arr_msg = wait_arrived(
                 driver,
@@ -189,7 +226,14 @@ class PlaybookOrderProcessor(LoggerMixin):
                 "product": product,
             }
             scraped.append(row)
+            self.logger.info(
+                "playbook：步骤 调用 addedCartCallbackSimple item=%s goods_no=%s price=%s",
+                item_id,
+                row.get("goods_no") or "",
+                row.get("price"),
+            )
             ok_cb, cb_msg = self._added_cart(order, row, store_name, use_curl)
+            self.logger.info("playbook：addedCartCallbackSimple 结果 ok=%s msg=%s", ok_cb, cb_msg or "-")
             if not ok_cb:
                 msgs = ["addedCartCallbackSimple 未成功（Message=%s）" % (cb_msg or "-")]
                 self._fail(order, msgs, "addedCart")
@@ -200,6 +244,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             from_page = str(check_cfg.get("single_from") or "next_page")
         else:
             from_page = str(check_cfg.get("multi_from") or "cart")
+        self.logger.info("playbook：步骤 进入 checkCart from=%s %s", from_page, self._page_state(driver))
         err_nav = self._goto_check_cart_page(driver, from_page, check_cfg, use_cart)
         if err_nav:
             self._fail(order, [err_nav], "checkCart")
@@ -260,6 +305,12 @@ class PlaybookOrderProcessor(LoggerMixin):
             for g in scraped
         ]
         total = int(chk_bag.get("total") or last_price)
+        self.logger.info(
+            "playbook：步骤 调用 checkCartGoodsSimple total=%s goods_fee=%s dry_run=%s",
+            total,
+            int(chk_bag.get("goods_fee") or last_price),
+            self._is_dry_run(),
+        )
         ok_chk, chk_err, chk_raw = check_cart_goods_simple(
             order,
             total=total,
@@ -269,6 +320,12 @@ class PlaybookOrderProcessor(LoggerMixin):
             config=self.config,
             goods_list_override=goods_list,
             use_curl=use_curl,
+        )
+        self.logger.info(
+            "playbook：checkCartGoodsSimple 返回 ok=%s err=%s raw=%s",
+            ok_chk,
+            chk_err or "-",
+            (chk_raw or "")[:200],
         )
         if not ok_chk:
             self._fail(order, ["checkCartGoodsSimple 失败: %s" % chk_err], "checkCart")
@@ -297,6 +354,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             confirm_cfg, treat_top_arrived_as_success=not bool(confirm_cfg.get("pages"))
         )
         stop_idx = purchase_page_index(pay_pages, confirm_cfg) if dry else None
+        self.logger.info("playbook：步骤 进入确认支付 %s", self._page_state(driver))
         walk_err, pay_bag = self._walk_pages(
             driver,
             confirm_cfg,
@@ -382,6 +440,7 @@ class PlaybookOrderProcessor(LoggerMixin):
         credit = str(
             (self.config.get("payment") or {}).get("add_no_credit_card") or ident.get("credit_card") or ""
         ).strip()
+        self.logger.info("playbook：步骤 调用 addNoCallbackSimple purchase_no=%s", purchase_no)
         ok_add, add_err, add_raw = send_add_no_callback(
             order,
             [{"no": purchase_no, "url": purchase_url}],
@@ -389,6 +448,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             config=self.config,
             use_curl=use_curl,
         )
+        self.logger.info("playbook：addNoCallbackSimple 返回 ok=%s err=%s", ok_add, add_err or "-")
         if not ok_add:
             self._fail(order, ["addNoCallbackSimple 失败: %s" % add_err], "addNo")
             return False, self._summary(
@@ -405,6 +465,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             {"no": g.get("goods_no"), "price": int(g.get("price") or last_price or 0), "num": int(g.get("quantity") or 1)}
             for g in scraped
         ]
+        self.logger.info("playbook：步骤 调用 updateGoodsNoCallback purchase_no=%s", purchase_no)
         ok_u, uerr = send_update_goods_no_callback(
             order,
             purchase_no,
@@ -528,6 +589,7 @@ class PlaybookOrderProcessor(LoggerMixin):
         for i, page in enumerate(pages):
             name = page_label(page, i)
             is_last = i == len(pages) - 1
+            self.logger.info("playbook：步骤 %s/%s %s", stage_name, name, self._page_state(driver))
             wait_load = page.get("wait_after_load_seconds")
             if wait_load in (None, ""):
                 wait_load = stage.get("wait_after_load_seconds")
@@ -588,8 +650,11 @@ class PlaybookOrderProcessor(LoggerMixin):
             if not should_click:
                 continue
             self._pre_click_wait("%s/%s" % (stage_name, name))
+            self.logger.info("playbook：点击下一步 %s/%s %s", stage_name, name, self._page_state(driver))
             if not click_first(driver, nxt, timeout=8, logger=self.logger):
+                self.logger.error("playbook：%s/%s 点击下一步失败 %s", stage_name, name, self._page_state(driver))
                 return "「%s/%s」点击下一步失败" % (stage_name, name), bag
+            self.logger.info("playbook：已点击下一步 %s/%s", stage_name, name)
             wait_click = page.get("wait_after_click_seconds")
             if wait_click in (None, ""):
                 wait_click = stage.get("wait_after_click_seconds")
