@@ -11,6 +11,7 @@ from __future__ import annotations
 import logging
 import re
 import time
+from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
 from selenium.webdriver.common.by import By
@@ -20,6 +21,7 @@ from src.notification.feishu_notifier import FeishuNotifier
 from src.notification.ticket_creator import TicketCreator
 from src.order.add_no_callback import send_add_no_callback
 from src.order.added_cart_callback import send_added_cart_callback
+from src.order.cancel_order import send_cancel_order_simple
 from src.order.rakuma_request_store import RakumaRequestStore
 from src.order.update_goods_no_callback import send_update_goods_no_callback
 from src.payment.confirm_page_verifier import (
@@ -38,6 +40,12 @@ _YEN_RE = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)")
 STORE_NAME = "rakuma"
 CREDIT_CARD = "GMO2167"
 LOGIN_URL = "https://fril.jp/"
+REQUEST_TIMEOUT_HOURS = 48
+THREEDS_POLL_SECONDS = 10
+_CARD_LAST4_RE = re.compile(
+    r"(?:Master|Visa|JCB|AMEX|Diners|American Express)?\s*\*{2,}\s*(\d{4})",
+    re.IGNORECASE,
+)
 SOLD_TEXTS = ("売り切れました", "コピーして出品する")
 RESTRICT_TEXTS = (
     "アカウントが制限されています",
@@ -187,9 +195,13 @@ class RakumaOrderProcessor(LoggerMixin):
             return False, self._summary(order, failure_reason=msg)
 
         try:
-            self._ensure_login()
+            logged_in = self._ensure_login()
         except Exception as e:
             msg = "登录检查失败: %s" % e
+            self._fail(order, [msg], "登录")
+            return False, self._summary(order, failure_reason=msg)
+        if not logged_in:
+            msg = "rakuma 未登录，已停止本单。请先在该站点浏览器里登录后再跑。"
             self._fail(order, [msg], "登录")
             return False, self._summary(order, failure_reason=msg)
 
@@ -237,6 +249,9 @@ class RakumaOrderProcessor(LoggerMixin):
             )
 
         if "購入申請中" in btn_text:
+            expired = self._expire_request_if_needed(order, item_id)
+            if expired:
+                return False, expired
             if not self._is_dry_run():
                 self.request_store.upsert_waiting(
                     order, item_id=item_id, product_url=product_url, note="購入申請中"
@@ -308,6 +323,10 @@ class RakumaOrderProcessor(LoggerMixin):
                 url = str(rec.get("product_url") or "").strip()
                 order["products"] = [{"url": url, "goods_no": "", "quantity": 1}]
             self.logger.info("rakuma：回看申请单 order=%s url=%s", oid, rec.get("product_url") or "-")
+            expired = self._expire_request_if_needed(order, str(rec.get("item_id") or ""), rec)
+            if expired:
+                summaries.append(expired)
+                continue
             try:
                 ok, summary = self.process_order(order)
             except Exception as e:
@@ -448,6 +467,11 @@ class RakumaOrderProcessor(LoggerMixin):
         if pay_err:
             self._fail(order, [pay_err, self._page_state(driver)], "确认支付")
             return False, self._summary(order, failure_reason=pay_err)
+
+        card_err = self._require_card_last4(driver)
+        if card_err:
+            self._fail(order, [card_err, self._page_state(driver)], "确认支付")
+            return False, self._summary(order, failure_reason=card_err)
 
         pay_price = self._checkout_price(driver) or pay_price
         if not pay_price:
@@ -676,24 +700,19 @@ class RakumaOrderProcessor(LoggerMixin):
             return "点击購入内容を確認する后未出现確定する"
         return ""
 
-    def _ensure_login(self) -> None:
+    def _ensure_login(self) -> bool:
         driver = self.browser_manager.get_driver()
         if self._looks_logged_in(driver):
             self.logger.info("rakuma：已看到マイページ，跳过登录")
-            return
+            return True
         self.logger.info("rakuma：打开首页检查登录")
         self.browser_manager.navigate(LOGIN_URL)
         time.sleep(2)
         if self._looks_logged_in(driver):
             self.logger.info("rakuma：首页已登录")
-            return
-        cfg_login = self.config.get("login") if isinstance(self.config.get("login"), dict) else {}
-        email = str(cfg_login.get("email") or "").strip()
-        password = str(cfg_login.get("password") or "").strip()
-        if not email or not password:
-            self.logger.warning("rakuma：未见登录态，且 config.yaml 未填账密，请先手动登录")
-            return
-        self.logger.warning("rakuma：自动填账密未作为主路径，请优先用手动登录保持会话")
+            return True
+        self.logger.warning("rakuma：未见登录态，本单停止。请先手动登录并保持会话")
+        return False
 
     def _looks_logged_in(self, driver) -> bool:
         try:
@@ -865,11 +884,11 @@ class RakumaOrderProcessor(LoggerMixin):
             pass
 
     def _wait_paid(self, driver, order: Dict[str, Any], timeout: float) -> Tuple[bool, str]:
-        """等到成功页。遇到 3DS 时发一次飞书，留在当前页等人把验证码填进去。"""
+        """等到成功页。进入 3DS 后停止其它操作，每 10 秒检查一次，直到成功页出现。"""
         end = time.time() + timeout
-        threeds_deadline = 0.0
+        waiting_3ds = False
         notified = False
-        while time.time() < max(end, threeds_deadline):
+        while True:
             self._focus_relevant_window(driver)
             if self._is_success_page(driver):
                 self.logger.info(
@@ -879,19 +898,29 @@ class RakumaOrderProcessor(LoggerMixin):
                 )
                 return True, ""
             if self._is_threeds_page(driver):
-                if threeds_deadline <= 0:
-                    threeds_deadline = time.time() + 480
+                if not waiting_3ds:
+                    waiting_3ds = True
                     self.logger.warning(
-                        "rakuma：进入 3DS，等待人工输入ワンタイムパスワード %s",
+                        "rakuma：进入 3DS，停止其它操作并待机，每 %s 秒检查成功页 %s",
+                        THREEDS_POLL_SECONDS,
                         self._page_state(driver),
                     )
                 if not notified:
                     notified = True
                     self._notify_threeds(order)
+                time.sleep(THREEDS_POLL_SECONDS)
+                continue
+            if waiting_3ds:
+                self.logger.info(
+                    "rakuma：3DS 待机中，尚未看到成功页，%s 秒后再检查 %s",
+                    THREEDS_POLL_SECONDS,
+                    self._page_state(driver),
+                )
+                time.sleep(THREEDS_POLL_SECONDS)
+                continue
+            if time.time() >= end:
+                return False, "点击確定する后未进入成功页 %s" % self._page_state(driver)
             time.sleep(1.0)
-        if threeds_deadline:
-            return False, "3DS 等待超时，未看到支付成功页 %s" % self._page_state(driver)
-        return False, "点击確定する后未进入成功页 %s" % self._page_state(driver)
 
     def _notify_threeds(self, order: Dict[str, Any]) -> None:
         from src.utils.dev_test import skip_feishu
@@ -905,13 +934,88 @@ class RakumaOrderProcessor(LoggerMixin):
                 [
                     "浏览器已进入银行卡 3DS。",
                     "请把飞书群里这一单的ワンタイムパスワード填进当前页面，再点送信。",
-                    "程序会继续等到「クレジットカード払いを受け付けました」，这一步先不建工单。",
+                    "程序已停止其它操作，每 10 秒检查一次，直到出现「クレジットカード払いを受け付けました」。这一步先不建工单。",
                 ],
                 user_id=order.get("user_id"),
                 extra="3DS 待人工输入验证码",
             )
         except Exception as e:
             self.logger.warning("rakuma：3DS 飞书提醒失败: %s", e)
+
+    def _card_last4(self) -> str:
+        credit = str(
+            (self.config.get("payment") or {}).get("add_no_credit_card") or CREDIT_CARD
+        ).strip() or CREDIT_CARD
+        digits = re.sub(r"\D", "", credit)
+        return digits[-4:] if len(digits) >= 4 else "2167"
+
+    def _require_card_last4(self, driver) -> str:
+        """选卡回到付款页后，页面会显示 Master***2167。尾号不对就停，不点確定する。"""
+        want = self._card_last4()
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        found = _CARD_LAST4_RE.findall(src)
+        if want in found:
+            self.logger.info("rakuma：付款页卡尾号=%s", want)
+            return ""
+        if found:
+            return "付款页卡尾号不是 %s，当前=%s，未点击確定する" % (want, ",".join(found))
+        return "付款页未读到卡尾号 %s，未点击確定する" % want
+
+    def _parse_iso(self, raw: Any) -> Optional[datetime]:
+        text = str(raw or "").strip()
+        if not text:
+            return None
+        try:
+            return datetime.fromisoformat(text)
+        except Exception:
+            return None
+
+    def _request_expired(self, rec: Optional[Dict[str, Any]]) -> bool:
+        if not isinstance(rec, dict):
+            return False
+        started = self._parse_iso(rec.get("created_at")) or self._parse_iso(rec.get("updated_at"))
+        if started is None:
+            return False
+        now = datetime.now().astimezone()
+        if started.tzinfo is None:
+            started = started.replace(tzinfo=now.tzinfo)
+        return now - started >= timedelta(hours=REQUEST_TIMEOUT_HOURS)
+
+    def _expire_request_if_needed(
+        self,
+        order: Dict[str, Any],
+        item_id: str,
+        rec: Optional[Dict[str, Any]] = None,
+    ) -> Optional[Dict[str, Any]]:
+        oid = str(order.get("order_id") or "").strip()
+        record = rec if isinstance(rec, dict) else self.request_store.get(oid)
+        if not self._request_expired(record):
+            return None
+        msg = "購入申請超过 %s 小时未通过，准备取消 order=%s item=%s" % (
+            REQUEST_TIMEOUT_HOURS,
+            oid or "-",
+            item_id or "-",
+        )
+        self.logger.warning("rakuma：%s", msg)
+        if self._is_dry_run():
+            return self._summary(order, failure_reason=msg)
+        use_curl = bool((self.config.get("order_api") or {}).get("use_curl_for_order_api", True))
+        ok, err, _raw = send_cancel_order_simple(
+            order,
+            self.config,
+            reason="購入申請超过48小时未通过",
+            use_curl=use_curl,
+        )
+        if not ok:
+            fail = "購入申請超过48小时，cancelOrderSimple 失败: %s" % (err or "-")
+            self._fail(order, [msg, fail], "申請超时")
+            return self._summary(order, failure_reason=fail)
+        self.request_store.consume(oid, "lost", "購入申請超过48小时未通过，已取消")
+        self._fail(order, [msg, "已调用 cancelOrderSimple 取消订单"], "申請超时")
+        return self._summary(order, failure_reason=msg)
 
     def _rakuma_order_id(self, driver) -> str:
         """付款页「オーダーID」下的 9 位数字。不用商品链接，也不用表单里另一个 order_id。"""
