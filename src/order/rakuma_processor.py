@@ -38,6 +38,15 @@ _ITEM_ID_RE = re.compile(
     r"(?:item\.fril\.jp/|/item/|item_id=)([A-Za-z0-9_-]+)", re.IGNORECASE
 )
 _YEN_RE = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)")
+_NUMERIC_ITEM_RE = re.compile(r"img\.fril\.jp/img/(\d+)/", re.IGNORECASE)
+GREETING_TEXT = (
+    "このたびは商品を購入させていただきました、ラクマ公認　購入代行サービスJPGOODBUYでございます。\n"
+    "JPGOODBUYでは、ラクマを利用できない海外在住のお客さまのために、商品を代理で購入し発送するサービスを運営しております。\n"
+    " お取引の手順は普段と変わりません。よろしくお願いいたします。 \n"
+    "ラクマ公認　購入代行サービスJPGOODBUY詳細につきましては、プロフィール文をご確認いただけますと幸いです。\n"
+    "お取引にご不明点等ございましたらお気軽にお知らせくださいませ。"
+)
+GREETING_RETRY = 3
 _TITLE_PUNCT_RE = re.compile(
     r"[\s　\-_/~～・･·.,，。、:：;；'\"“”‘’【】\[\]()（）「」『』!！?？＋+]+"
 )
@@ -127,6 +136,7 @@ class RakumaOrderProcessor(LoggerMixin):
         self.ticket_creator = TicketCreator(config)
         self.feishu_notifier = FeishuNotifier(config)
         self.request_store = RakumaRequestStore(config)
+        self._numeric_item_id = ""
         self._attach_site_log()
 
     def _attach_site_log(self) -> None:
@@ -221,6 +231,7 @@ class RakumaOrderProcessor(LoggerMixin):
         if len(products) > 1:
             self.logger.warning("rakuma 按单商品处理，本单含 %s 个商品，仅处理第一个", len(products))
 
+        self._numeric_item_id = ""
         product = products[0]
         product_url = str(product.get("url") or "").strip()
         item_id = extract_rakuma_item_id(product_url)
@@ -254,6 +265,9 @@ class RakumaOrderProcessor(LoggerMixin):
             self._fail(order, [mismatch], "商品核对")
             return False, self._summary(order, failure_reason=mismatch)
         self._remember_title(order, self._product_title(driver))
+        self._numeric_item_id = self._read_numeric_item_id(driver)
+        if self._numeric_item_id:
+            self.logger.info("rakuma：商品数字ID=%s", self._numeric_item_id)
 
         page_src = driver.page_source or ""
         btn = self._buy_button(driver)
@@ -649,6 +663,10 @@ class RakumaOrderProcessor(LoggerMixin):
             )
 
         purchase_no = success_order_no
+        if not self._is_dry_run():
+            greet_err = self._send_greeting(driver, order, purchase_no)
+            if greet_err:
+                self._notify_greeting_failed(order, purchase_no, greet_err)
         purchase_url = "https://fril.jp/item/%s" % item_id
         credit = str(
             (self.config.get("payment") or {}).get("add_no_credit_card") or CREDIT_CARD
@@ -909,6 +927,102 @@ class RakumaOrderProcessor(LoggerMixin):
             page_title[:80],
         )
         return ""
+
+    def _read_numeric_item_id(self, driver) -> str:
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        m = _NUMERIC_ITEM_RE.search(src)
+        return m.group(1) if m else ""
+
+    def _receipt_url(self, numeric_id: str) -> str:
+        return "https://web.fril.jp/v2/purchase/receipt/item?is_web=1&item_id=%s" % numeric_id
+
+    def _greeting_sent(self, driver) -> bool:
+        try:
+            rows = driver.find_elements(By.CSS_SELECTOR, "div.comment-row.left-user")
+        except Exception:
+            rows = []
+        for row in rows:
+            text = self._el_text(row)
+            if "このたびは商品を購入させていただきました" in text and "JPGOODBUY" in text:
+                return True
+        return False
+
+    def _send_greeting(self, driver, order: Dict[str, Any], purchase_no: str) -> str:
+        """支付成功后打开取引页发送寒暄语。成功返回空串，失败返回原因。"""
+        numeric_id = self._numeric_item_id or self._read_numeric_item_id(driver)
+        if not numeric_id:
+            return "支付已成功，但未抓到商品数字ID，无法打开取引页发送寒暄语"
+        self._numeric_item_id = numeric_id
+        url = self._receipt_url(numeric_id)
+        last_err = ""
+        for attempt in range(1, GREETING_RETRY + 1):
+            self.logger.info(
+                "rakuma：发送寒暄语 第%s/%s次 item_id=%s purchase_no=%s",
+                attempt,
+                GREETING_RETRY,
+                numeric_id,
+                purchase_no,
+            )
+            try:
+                self.browser_manager.navigate(url)
+                time.sleep(2)
+                if self._greeting_sent(driver):
+                    self.logger.info("rakuma：寒暄语已在取引页，无需重发")
+                    return ""
+                box = self._wait_displayed(driver, "textarea#order-comment", 15)
+                btn = self._first_displayed(driver, "button#comment-btn")
+                if box is None or btn is None:
+                    last_err = "取引页没有留言框或发送按钮 %s" % self._page_state(driver)
+                    self.logger.warning("rakuma：%s", last_err)
+                    continue
+                box.clear()
+                box.send_keys(GREETING_TEXT)
+                typed = box.get_attribute("value") or ""
+                if "JPGOODBUYでございます" not in typed:
+                    driver.execute_script(
+                        "arguments[0].value = arguments[1];"
+                        "arguments[0].dispatchEvent(new Event('input', {bubbles:true}));",
+                        box,
+                        GREETING_TEXT,
+                    )
+                self._click(driver, btn, "取引メッセージを送る")
+                time.sleep(2)
+                driver.refresh()
+                time.sleep(2)
+                if self._greeting_sent(driver):
+                    self.logger.info("rakuma：寒暄语发送成功")
+                    return ""
+                last_err = "刷新后未看到寒暄语 %s" % self._page_state(driver)
+                self.logger.warning("rakuma：%s", last_err)
+            except Exception as e:
+                last_err = "发送寒暄语异常: %s" % e
+                self.logger.warning("rakuma：%s", last_err)
+        return "支付已成功，寒暄语重试%s次仍失败。%s url=%s" % (
+            GREETING_RETRY,
+            last_err or "-",
+            url,
+        )
+
+    def _notify_greeting_failed(self, order: Dict[str, Any], purchase_no: str, reason: str) -> None:
+        self.logger.warning("rakuma：%s", reason)
+        from src.utils.dev_test import skip_feishu
+
+        if skip_feishu(self.config):
+            self.logger.info("rakuma：测试模式，跳过寒暄语飞书提醒")
+            return
+        try:
+            self.feishu_notifier.notify_order_issue(
+                order.get("order_id", "未知"),
+                [reason, "支付已成功，请到取引页补发寒暄语。"],
+                user_id=order.get("user_id"),
+                extra="支付已成功，寒暄语发送失败",
+                purchase_no=purchase_no,
+            )
+        except Exception as e:
+            self.logger.warning("rakuma：寒暄语飞书提醒失败: %s", e)
 
     def _remember_title(self, order: Dict[str, Any], title: str) -> None:
         text = _norm_title(title)
