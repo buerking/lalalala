@@ -584,12 +584,11 @@ class RakumaOrderProcessor(LoggerMixin):
                 check_cart_response="ok",
             )
 
-        success_order_no = self._rakuma_order_id(driver)
+        success_order_no = self._success_url_order_id(driver)
         if success_order_no:
-            rakuma_order_no = success_order_no
-            self.logger.info("rakuma：成功页9位オーダーID=%s", rakuma_order_no)
-        if not rakuma_order_no:
-            msg = "支付已成功，但成功页未抓到9位オーダーID，未调用 addNo %s" % self._page_state(driver)
+            self.logger.info("rakuma：成功页 URL order_id=%s", success_order_no)
+        else:
+            msg = "支付已成功，但成功页 URL 未抓到9位 order_id，未调用 addNo %s" % self._page_state(driver)
             self._fail(order, [msg], "订单号")
             return False, self._summary(
                 order,
@@ -598,7 +597,7 @@ class RakumaOrderProcessor(LoggerMixin):
                 check_cart_response="ok",
             )
 
-        purchase_no = rakuma_order_no
+        purchase_no = success_order_no
         purchase_url = "https://fril.jp/item/%s" % item_id
         credit = str(
             (self.config.get("payment") or {}).get("add_no_credit_card") or CREDIT_CARD
@@ -1039,8 +1038,17 @@ class RakumaOrderProcessor(LoggerMixin):
         self._fail(order, [msg, "已调用 cancelOrderSimple 取消订单"], "申請超时")
         return self._summary(order, failure_reason=msg)
 
+    def _success_url_order_id(self, driver) -> str:
+        """成功页 URL 的 order_id，例如 result/card_v2?order_id=193425552。不用商品 ID。"""
+        try:
+            url = driver.current_url or ""
+        except Exception:
+            url = ""
+        m = re.search(r"[?&]order_id=(\d{9})(?:&|$)", url)
+        return m.group(1) if m else ""
+
     def _rakuma_order_id(self, driver) -> str:
-        """只认 9 位オーダーID。直购付款页付款前没有这个号，成功页看 ratOrderId。不用商品 ID。"""
+        """付款页上的 9 位オーダーID。只用于申请通过后的付款页核对，addNo 不用这个号。"""
         try:
             els = driver.find_elements(
                 By.XPATH,

@@ -28,6 +28,9 @@ _AFTER_PURCHASE_MARKERS = (
     "页面已下单成功",
     "未更新代购订单",
     "已点注文確定且拿到注文番号",
+    "支付已成功",
+    "クレジットカード払いを受け付けました",
+    "result/card_v2",
 )
 
 def classify_purchase_stage(
