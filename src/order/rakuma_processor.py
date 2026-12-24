@@ -33,7 +33,6 @@ from src.utils.logger import LoggerMixin
 _ITEM_ID_RE = re.compile(
     r"(?:item\.fril\.jp/|/item/|item_id=)([A-Za-z0-9_-]+)", re.IGNORECASE
 )
-_NUM_ITEM_RE = re.compile(r"[?&]item_id=(\d+)", re.IGNORECASE)
 _YEN_RE = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)")
 
 STORE_NAME = "rakuma"
@@ -517,7 +516,16 @@ class RakumaOrderProcessor(LoggerMixin):
 
         rakuma_order_no = self._rakuma_order_id(driver)
         if rakuma_order_no:
-            self.logger.info("rakuma：付款页オーダーID=%s", rakuma_order_no)
+            self.logger.info("rakuma：付款页9位オーダーID=%s", rakuma_order_no)
+        else:
+            msg = "付款页未抓到9位オーダーID，未点击確定する %s" % self._page_state(driver)
+            self._fail(order, [msg], "订单号")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
 
         if self._is_dry_run():
             msg = "dry-run：已停在確定する前 %s" % self._page_state(driver)
@@ -544,7 +552,7 @@ class RakumaOrderProcessor(LoggerMixin):
                 check_cart_response="ok",
             )
 
-        purchase_no = rakuma_order_no or self._purchase_no(driver) or item_id
+        purchase_no = rakuma_order_no
         purchase_url = "https://fril.jp/item/%s" % item_id
         credit = str(
             (self.config.get("payment") or {}).get("add_no_credit_card") or CREDIT_CARD
@@ -906,6 +914,7 @@ class RakumaOrderProcessor(LoggerMixin):
             self.logger.warning("rakuma：3DS 飞书提醒失败: %s", e)
 
     def _rakuma_order_id(self, driver) -> str:
+        """付款页「オーダーID」下的 9 位数字。不用商品链接，也不用表单里另一个 order_id。"""
         try:
             els = driver.find_elements(
                 By.XPATH,
@@ -917,29 +926,14 @@ class RakumaOrderProcessor(LoggerMixin):
             els = []
         for el in els:
             text = re.sub(r"\D", "", self._el_text(el))
-            if len(text) >= 6:
+            if len(text) == 9:
                 return text
         try:
             src = driver.page_source or ""
         except Exception:
             src = ""
-        m = re.search(r"オーダーID[\s\S]{0,400}?(\d{6,12})", src)
+        m = re.search(r"オーダーID[\s\S]{0,400}?(\d{9})(?!\d)", src)
         return m.group(1) if m else ""
-
-    def _purchase_no(self, driver) -> str:
-        src = driver.page_source or ""
-        for pat in (
-            r"取引番号[^A-Za-z0-9]{0,12}([A-Za-z0-9_-]{6,})",
-            r"注文番号[^A-Za-z0-9]{0,12}([A-Za-z0-9_-]{6,})",
-        ):
-            m = re.search(pat, src)
-            if m:
-                return m.group(1)
-        url = driver.current_url or ""
-        m = _NUM_ITEM_RE.search(url)
-        if m:
-            return m.group(1)
-        return extract_rakuma_item_id(url)
 
     def _shot_url(self, driver, order: Dict[str, Any], reason: str) -> str:
         if self._is_dry_run():
