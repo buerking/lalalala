@@ -105,6 +105,20 @@ class RakumaRequestStore:
             data["orders"] = orders
             self._save(data)
 
+    def remember_title(self, order_id: str, title: str) -> None:
+        oid = str(order_id or "").strip()
+        text = " ".join(str(title or "").split()).strip()
+        if not oid or not text:
+            return
+        with self._lock:
+            data = self.load()
+            for rec in data.get("orders") or []:
+                if isinstance(rec, dict) and str(rec.get("order_id") or "") == oid:
+                    rec["item_title"] = text
+                    rec["updated_at"] = _now_iso()
+                    self._save(data)
+                    return
+
     def touch(self, order_id: str, note: str = "") -> None:
         oid = str(order_id or "").strip()
         if not oid:

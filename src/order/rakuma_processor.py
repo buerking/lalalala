@@ -8,9 +8,11 @@ rakuma（fril.jp）写死下单：
 
 from __future__ import annotations
 
+import html
 import logging
 import re
 import time
+import unicodedata
 from datetime import datetime, timedelta
 from typing import Any, Dict, List, Optional, Tuple
 
@@ -36,6 +38,13 @@ _ITEM_ID_RE = re.compile(
     r"(?:item\.fril\.jp/|/item/|item_id=)([A-Za-z0-9_-]+)", re.IGNORECASE
 )
 _YEN_RE = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)")
+_TITLE_PUNCT_RE = re.compile(
+    r"[\s　\-_/~～・･·.,，。、:：;；'\"“”‘’【】\[\]()（）「」『』!！?？＋+]+"
+)
+_GENERIC_TITLE_RE = re.compile(
+    r"^(ラクマ|楽天ラクマ|rakuten rakuma|商品の購入|このサイトにアクセスできません)$",
+    re.IGNORECASE,
+)
 
 STORE_NAME = "rakuma"
 CREDIT_CARD = "GMO2167"
@@ -70,6 +79,32 @@ SUCCESS_URLS = ("/trade/buyer", "result_card")
 def extract_rakuma_item_id(url: str) -> str:
     m = _ITEM_ID_RE.search(url or "")
     return m.group(1) if m else ""
+
+
+def _norm_title(raw: Any) -> str:
+    text = html.unescape(str(raw or ""))
+    text = unicodedata.normalize("NFKC", text)
+    for sep in ("｜", "|"):
+        if sep in text:
+            text = text.split(sep)[0]
+    return " ".join(text.split()).strip()
+
+
+def _compact_title(raw: Any) -> str:
+    return _TITLE_PUNCT_RE.sub("", _norm_title(raw)).casefold()
+
+
+def _titles_match(expected: Any, page: Any) -> bool:
+    """标题去掉空格、全角和标点后比对。允许一边是另一边的主要部分，避免符号差异误杀。"""
+    left, right = _compact_title(expected), _compact_title(page)
+    if not left or not right:
+        return False
+    if left == right:
+        return True
+    short, long = (left, right) if len(left) <= len(right) else (right, left)
+    if len(short) < 8 or short not in long:
+        return False
+    return len(short) / len(long) >= 0.6
 
 
 def _yen_int(raw: Any) -> Optional[int]:
@@ -214,6 +249,12 @@ class RakumaOrderProcessor(LoggerMixin):
             self._fail(order, [msg, product_url], "商品页")
             return False, self._summary(order, failure_reason=msg)
 
+        mismatch = self._product_mismatch(driver, product, item_id)
+        if mismatch:
+            self._fail(order, [mismatch], "商品核对")
+            return False, self._summary(order, failure_reason=mismatch)
+        self._remember_title(order, self._product_title(driver))
+
         page_src = driver.page_source or ""
         btn = self._buy_button(driver)
         btn_text = self._el_text(btn)
@@ -256,6 +297,7 @@ class RakumaOrderProcessor(LoggerMixin):
                 self.request_store.upsert_waiting(
                     order, item_id=item_id, product_url=product_url, note="購入申請中"
                 )
+                self._remember_title(order, self._product_title(driver))
             msg = "購入申請中，等待卖家通过 item=%s" % item_id
             self.logger.info("rakuma：%s", msg)
             return False, self._summary(order, failure_reason=msg, request_waiting=True)
@@ -319,9 +361,17 @@ class RakumaOrderProcessor(LoggerMixin):
             if not order.get("order_id"):
                 order = dict(order)
                 order["order_id"] = oid
-            if not order.get("products"):
+            products = list(order.get("products") or [])
+            if not products:
                 url = str(rec.get("product_url") or "").strip()
-                order["products"] = [{"url": url, "goods_no": "", "quantity": 1}]
+                products = [{"url": url, "goods_no": "", "quantity": 1}]
+            first = dict(products[0]) if isinstance(products[0], dict) else {}
+            saved_title = str(rec.get("item_title") or "").strip()
+            if saved_title and not str(first.get("item_title") or "").strip():
+                first["item_title"] = saved_title
+            products[0] = first
+            order = dict(order)
+            order["products"] = products
             self.logger.info("rakuma：回看申请单 order=%s url=%s", oid, rec.get("product_url") or "-")
             expired = self._expire_request_if_needed(order, str(rec.get("item_id") or ""), rec)
             if expired:
@@ -401,6 +451,7 @@ class RakumaOrderProcessor(LoggerMixin):
         self.request_store.upsert_waiting(
             order, item_id=item_id, product_url=product_url, note="已提交購入申請"
         )
+        self._remember_title(order, self._product_title(driver))
         msg = "已提交購入申請，等待卖家通过 item=%s" % item_id
         self.logger.info("rakuma：%s", msg)
         return False, self._summary(order, failure_reason=msg, request_waiting=True)
@@ -762,12 +813,108 @@ class RakumaOrderProcessor(LoggerMixin):
         return None
 
     def _product_name(self, driver) -> str:
-        for css in ("h1", ".item__name"):
+        for css in ("h1.item__name", "h1.item-name", ".item__name", "h1"):
             el = self._first_displayed(driver, css)
-            text = self._el_text(el)
-            if text:
+            text = _norm_title(self._el_text(el))
+            if text and not self._title_unusable(text):
                 return text
+        try:
+            el = driver.find_element(By.CSS_SELECTOR, "meta[property='og:title']")
+            text = _norm_title(el.get_attribute("content") or "")
+        except Exception:
+            text = ""
+        if text and not self._title_unusable(text):
+            return text
         return ""
+
+    def _product_title(self, driver) -> str:
+        return self._product_name(driver)
+
+    def _title_unusable(self, title: str) -> bool:
+        text = _norm_title(title)
+        if len(_compact_title(text)) < 2:
+            return True
+        return bool(_GENERIC_TITLE_RE.match(text))
+
+    def _expected_title(self, product: Dict[str, Any], item_id: str) -> str:
+        goods_no = str(product.get("goods_no") or product.get("no") or "").strip()
+        item_key = (item_id or "").strip().lower()
+        for key in ("item_title", "title", "goods_name", "name"):
+            text = _norm_title(product.get(key))
+            if not text or text in ("未知商品", goods_no):
+                continue
+            if text.lower() == item_key or re.fullmatch(r"[0-9a-f]{16,}", text, re.I):
+                continue
+            if self._title_unusable(text):
+                continue
+            return text
+        return ""
+
+    def _dom_item_ids(self, driver) -> List[str]:
+        found: List[str] = []
+        specs = (
+            ("link[rel='canonical']", "href"),
+            ("meta[property='og:url']", "content"),
+        )
+        for css, attr in specs:
+            try:
+                els = driver.find_elements(By.CSS_SELECTOR, css)
+            except Exception:
+                continue
+            for el in els:
+                iid = extract_rakuma_item_id(el.get_attribute(attr) or "")
+                if iid and iid.lower() not in {x.lower() for x in found}:
+                    found.append(iid)
+        return found
+
+    def _product_mismatch(self, driver, product: Dict[str, Any], item_id: str) -> str:
+        """当前页必须是这单商品。链接或标题对不上时返回原因，对上返回空串。"""
+        try:
+            cur = driver.current_url or ""
+        except Exception:
+            cur = ""
+        url_id = extract_rakuma_item_id(cur)
+        if not url_id or url_id.lower() != item_id.lower():
+            return (
+                "当前页商品链接与订单不一致，未继续。订单item=%s 当前item=%s %s"
+                % (item_id, url_id or "-", self._page_state(driver))
+            )
+        dom_ids = self._dom_item_ids(driver)
+        if not dom_ids:
+            self.logger.info(
+                "rakuma：页面没有 canonical/og:url，改用地址和标题核对 item=%s",
+                item_id,
+            )
+        wrong = [x for x in dom_ids if x.lower() != item_id.lower()]
+        if wrong:
+            return (
+                "页面商品ID与订单不一致，未继续。订单item=%s 页面item=%s %s"
+                % (item_id, ",".join(wrong), self._page_state(driver))
+            )
+        page_title = self._product_title(driver)
+        expected = self._expected_title(product, item_id)
+        if self._title_unusable(page_title):
+            return "商品页标题未加载，未继续判断可购。订单item=%s %s" % (
+                item_id,
+                self._page_state(driver),
+            )
+        if expected and not _titles_match(expected, page_title):
+            return (
+                "商品标题与订单不一致，未继续。订单item=%s 订单标题=%s 页面标题=%s %s"
+                % (item_id, expected[:80], page_title[:80], self._page_state(driver))
+            )
+        self.logger.info(
+            "rakuma：商品核对通过 item=%s 标题=%s",
+            item_id,
+            page_title[:80],
+        )
+        return ""
+
+    def _remember_title(self, order: Dict[str, Any], title: str) -> None:
+        text = _norm_title(title)
+        if self._title_unusable(text) or self._is_dry_run():
+            return
+        self.request_store.remember_title(str(order.get("order_id") or ""), text)
 
     def _product_price(self, driver) -> Optional[int]:
         for css in ("span.item__price", "span.item__value"):
