@@ -86,13 +86,17 @@ def scan_playbook_tab_entries() -> List[Dict[str, Any]]:
             continue
         if data.get("enabled", True) is False:
             continue
+        adapter = str(data.get("adapter") or "playbook").strip() or "playbook"
+        if sid == "rakuma":
+            adapter = "rakuma"
         entries.append(
             {
                 "id": sid,
-                "adapter": "playbook",
+                "adapter": adapter,
                 "display_name": str(data.get("display_name") or sid).strip() or sid,
                 "enabled": True,
-                "manual_login_url": str(data.get("manual_login_url") or "").strip(),
+                "manual_login_url": str(data.get("manual_login_url") or "").strip()
+                or ("https://fril.jp/" if sid == "rakuma" else ""),
             }
         )
     return entries

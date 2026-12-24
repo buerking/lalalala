@@ -73,6 +73,8 @@ def register_playbook_api(app: FastAPI) -> None:
     def api_put_site(site_id: str, body: SitePayload):
         if not is_valid_site_id(site_id):
             raise HTTPException(400, "非法站点 id")
+        if site_id == "rakuma":
+            raise HTTPException(400, "rakuma 使用写死流程，不能从后台改配置")
         payload = copy.deepcopy(body.data or {})
         payload["id"] = site_id
         payload["adapter"] = "playbook"

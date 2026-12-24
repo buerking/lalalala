@@ -167,6 +167,17 @@ def run_playbook_dry_run(
     data, err = load_site_yaml(site_id)
     if err:
         raise ValueError(err)
+    if site_id == "rakuma" and not ((data.get("dry_run") or {}).get("order") or {}).get("url"):
+        data = dict(data)
+        data["dry_run"] = {
+            "order": {
+                "url": "https://item.fril.jp/7db58d40e9815b58c6a65dea0af83640",
+                "goods_id": "1",
+                "goods_no": "",
+                "quantity": 1,
+                "price": 300,
+            }
+        }
     order = build_dry_run_order(data, order_overrides)
     url = ""
     summary: Dict[str, Any] = {}
@@ -185,7 +196,10 @@ def run_playbook_dry_run(
         logger = _dry_run_logger(merged)
         logger.setLevel(logging.INFO)
         logger.info("dry-run：开始 site=%s 日志文件=%s", site_id, log_file)
-        _log_loaded_rules(logger, site_id, data)
+        if site_id == "rakuma":
+            logger.info("dry-run：rakuma 使用写死流程，不读 playbook 页面配置")
+        else:
+            _log_loaded_rules(logger, site_id, data)
 
         with _lock:
             bm = _browsers.get(site_id)
@@ -204,7 +218,13 @@ def run_playbook_dry_run(
                         % e
                     )
                 _browsers[site_id] = bm
-        processor = PlaybookOrderProcessor(merged, bm)
+        if site_id == "rakuma":
+            from src.order.rakuma_processor import RakumaOrderProcessor
+
+            merged["_rakuma_dry_run"] = True
+            processor = RakumaOrderProcessor(merged, bm)
+        else:
+            processor = PlaybookOrderProcessor(merged, bm)
         ok, summary = processor.process_order(order)
         try:
             url = bm.get_driver().current_url or ""

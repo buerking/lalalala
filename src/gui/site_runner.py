@@ -113,9 +113,9 @@ class SiteRunner:
         self._logger().info("已获得处理锁，开始执行本轮自动任务")
         return True
 
-    def _begin_manual_batch(self) -> bool:
+    def _begin_manual_batch(self, action: str = "手动处理 PayPay 队列") -> bool:
         """
-        申请手动 PayPay 队列锁（非阻塞）。
+        申请手动操作锁（非阻塞）。
         Returns:
             True 已持锁；False 当前自动/其他手动占用，应拒绝。
         """
@@ -125,11 +125,12 @@ class SiteRunner:
         owner = self._get_busy_owner() or "订单处理"
         label = {
             "auto": "自动订单批处理",
-            "manual": "另一轮手动 PayPay 队列",
+            "manual": "另一轮手动操作",
         }.get(owner, owner)
         self._logger().warning(
-            "当前正在%s，无法开始手动处理 PayPay 队列（请等待结束后再点）",
+            "当前正在%s，无法开始%s（请等待结束后再点）",
             label,
+            action,
         )
         return False
 
@@ -729,6 +730,10 @@ class SiteRunner:
                         if skip_rest_on_network_queue:
                             skip_rest = True
                             skip_reason = str(reason or "")
+                    elif (summary or {}).get("request_waiting"):
+                        self._logger().info(
+                            "订单 %s 等待 rakuma 購入申請通过: %s", oid, reason
+                        )
                     else:
                         self._logger().error("订单 %s 未成功: %s", oid, reason)
             except Exception as e:
@@ -919,6 +924,16 @@ class SiteRunner:
             except Exception as e:
                 self._logger().error("雅虎闲置议价盯价失败: %s", e, exc_info=True)
 
+        rakuma_watched_ids = set()
+        if self.adapter == "rakuma":
+            rakuma_watched_ids, rakuma_watch_summaries = self._run_rakuma_request_watch(
+                order_processor
+            )
+            for summary in rakuma_watch_summaries:
+                summaries.append(summary)
+                if (summary or {}).get("success"):
+                    success_count += 1
+
         market_n = 0
         books_ok = 0
         books_n = 0
@@ -939,8 +954,24 @@ class SiteRunner:
             self._logger().info("获取到 %s 个订单", len(orders))
             market_phase = "乐天市场" if self.adapter == "rakuten" else ""
             orders = self._screen_prohibited_orders(orders, phase=market_phase)
+            if self.adapter == "rakuma" and rakuma_watched_ids:
+                before = len(orders)
+                orders = [
+                    o
+                    for o in orders
+                    if str(o.get("order_id") or "").strip() not in rakuma_watched_ids
+                ]
+                skipped = before - len(orders)
+                if skipped:
+                    self._logger().info(
+                        "rakuma：本轮已回看 %s 单申请等待中的订单，拉单结果里跳过重复处理",
+                        skipped,
+                    )
             if not orders:
-                self._logger().info("本轮订单均为禁售已跳过")
+                if self.adapter == "rakuma" and rakuma_watched_ids:
+                    self._logger().info("rakuma：本轮拉到的订单已在申請回看中处理")
+                else:
+                    self._logger().info("本轮订单均为禁售已跳过")
             else:
                 if self.adapter == "yahoo_fleamarket":
                     orders = self._apply_yahoo_network_retry_queue(orders)
@@ -997,6 +1028,110 @@ class SiteRunner:
         self._logger().info("任务完成，成功 %s/%s", success_count, market_n)
         self._run_yahoo_bargain_submit(bargain)
         return True
+
+    def _run_rakuma_request_watch(self, order_processor: OrderProcessor):
+        watched = set()
+        summaries = []
+        try:
+            from src.order.rakuma_processor import RakumaOrderProcessor
+            from src.order.rakuma_request_store import RakumaRequestStore
+
+            store = RakumaRequestStore(self.merged_config)
+            waiting = store.list_waiting()
+            if not waiting:
+                return watched, summaries
+            rp = RakumaOrderProcessor(self.merged_config, self.browser_manager)
+            self._logger().info("rakuma：开始回看購入申請队列 %s 单", len(waiting))
+            for rec in waiting:
+                oid = str(rec.get("order_id") or "").strip()
+                if oid:
+                    watched.add(oid)
+            summaries = rp.watch_waiting_orders()
+            ok_n = sum(1 for s in summaries if (s or {}).get("success"))
+            wait_n = sum(1 for s in summaries if (s or {}).get("request_waiting"))
+            self._logger().info(
+                "rakuma：申請回看结束 成功=%s 仍等待=%s 其他=%s",
+                ok_n,
+                wait_n,
+                max(0, len(summaries) - ok_n - wait_n),
+            )
+        except Exception as e:
+            self._logger().error("rakuma：購入申請回看失败: %s", e, exc_info=True)
+        return watched, summaries
+
+    def run_rakuma_prepay_test(
+        self,
+        product_url: str,
+        on_done: Optional[Callable[[bool, str], None]] = None,
+    ) -> None:
+        """GUI：用输入的商品链接走到確定する前。不拉正式单，不点付款，不打正式回调。"""
+        if self.adapter != "rakuma" and self.site_id != "rakuma":
+            if on_done:
+                self.root.after(0, lambda: on_done(False, "只有 rakuma 站点支持付款前测试"))
+            return
+
+        def finish(ok: bool, msg: str) -> None:
+            if on_done:
+                self.root.after(0, lambda: on_done(ok, msg))
+
+        def run() -> None:
+            if not self._begin_manual_batch("rakuma 付款前测试"):
+                finish(False, "当前正在处理订单，请等这一轮结束后再测")
+                return
+            try:
+                self._ensure_browser_mode(force_headed=True, reason="rakuma 付款前测试需可见窗口")
+                cfg = copy.deepcopy(self.merged_config)
+                cfg["_rakuma_dry_run"] = True
+                cfg["_log_namespace"] = self.site_id
+                dev = dict(cfg.get("dev_test") or {})
+                dev["enabled"] = True
+                dev["stop_before_purchase"] = True
+                dev["skip_callbacks"] = True
+                dev["skip_feishu"] = True
+                cfg["dev_test"] = dev
+                order = {
+                    "order_id": "GUI-TEST",
+                    "order_no": "GUI-TEST",
+                    "user_id": "gui-test",
+                    "mark": "gui-test",
+                    "secret": "gui-test",
+                    "products": [
+                        {
+                            "url": product_url,
+                            "goods_id": "1",
+                            "goods_no": "",
+                            "quantity": 1,
+                            "price": 0,
+                            "name": "gui-test",
+                        }
+                    ],
+                }
+                from src.order.rakuma_processor import RakumaOrderProcessor
+
+                processor = RakumaOrderProcessor(cfg, self.browser_manager)
+                self._logger().info("rakuma：付款前测试开始 url=%s", product_url)
+                ok, summary = processor.process_order(order)
+                msg = str(
+                    (summary or {}).get("failure_reason")
+                    or ("已停在確定する前" if ok else "付款前测试失败")
+                )
+                self._logger().info("rakuma：付款前测试结束 ok=%s %s", ok, msg)
+                self._emit_ui("付款前测试：%s" % msg)
+                finish(bool(ok), msg)
+            except Exception as e:
+                self._logger().error("rakuma：付款前测试异常: %s", e, exc_info=True)
+                finish(False, "付款前测试异常: %s" % e)
+            finally:
+                self._end_batch()
+                if self.is_running:
+                    try:
+                        self._ensure_browser_mode(
+                            force_headed=False, reason="rakuma 付款前测试后恢复全自动"
+                        )
+                    except Exception as e:
+                        self._logger().warning("rakuma：测试后恢复浏览器模式失败: %s", e)
+
+        threading.Thread(target=run, daemon=True).start()
 
     def _yahoo_bargain_service(self, order_processor: OrderProcessor):
         if self.adapter != "yahoo_fleamarket":

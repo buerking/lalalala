@@ -1,0 +1,1041 @@
+# -*- coding: utf-8 -*-
+"""
+rakuma（fril.jp）写死下单：
+- 商品页有 div.item__icon.request-required（すぐに購入可）→ 直购
+- 没有该标记 → 先購入申請，入等待队列，之后回看；通过后再买
+选择器按已跑通的直购页和申请页 HTML 固定，不读 playbook YAML。
+"""
+
+from __future__ import annotations
+
+import logging
+import re
+import time
+from typing import Any, Dict, List, Optional, Tuple
+
+from selenium.webdriver.common.by import By
+
+from src.browser.browser_manager import BrowserManager
+from src.notification.feishu_notifier import FeishuNotifier
+from src.notification.ticket_creator import TicketCreator
+from src.order.add_no_callback import send_add_no_callback
+from src.order.added_cart_callback import send_added_cart_callback
+from src.order.rakuma_request_store import RakumaRequestStore
+from src.order.update_goods_no_callback import send_update_goods_no_callback
+from src.payment.confirm_page_verifier import (
+    check_cart_goods_simple,
+    screenshot_url_or_placeholder,
+    take_full_page_screenshot,
+    upload_screenshot_get_url,
+)
+from src.utils.logger import LoggerMixin
+
+_ITEM_ID_RE = re.compile(
+    r"(?:item\.fril\.jp/|/item/|item_id=)([A-Za-z0-9_-]+)", re.IGNORECASE
+)
+_NUM_ITEM_RE = re.compile(r"[?&]item_id=(\d+)", re.IGNORECASE)
+_YEN_RE = re.compile(r"([0-9]{1,3}(?:,[0-9]{3})+|[0-9]+)")
+
+STORE_NAME = "rakuma"
+CREDIT_CARD = "GMO2167"
+LOGIN_URL = "https://fril.jp/"
+SOLD_TEXTS = ("売り切れました", "コピーして出品する")
+RESTRICT_TEXTS = (
+    "アカウントが制限されています",
+    "購入ができるユーザーが制限されています",
+)
+THREEDS_TEXTS = (
+    "ワンタイムパスワード",
+    "ご購入のための本人確認",
+    "本人認証",
+    "3Dセキュア",
+    "3-D Secure",
+)
+THREEDS_URLS = ("acs-jcn.dnp-cdms.jp", "idpassword_receive")
+SUCCESS_TEXTS = (
+    "クレジットカード払いを受け付けました",
+    "購入が完了",
+    "取引が始まりました",
+)
+SUCCESS_URLS = ("/trade/buyer", "result_card")
+
+
+def extract_rakuma_item_id(url: str) -> str:
+    m = _ITEM_ID_RE.search(url or "")
+    return m.group(1) if m else ""
+
+
+def _yen_int(raw: Any) -> Optional[int]:
+    if raw is None:
+        return None
+    m = _YEN_RE.search(str(raw).replace("¥", "").replace("円", ""))
+    if not m:
+        return None
+    try:
+        n = int(m.group(1).replace(",", ""))
+    except (TypeError, ValueError):
+        return None
+    return n if n > 0 else None
+
+
+class RakumaOrderProcessor(LoggerMixin):
+    def __init__(self, config: Dict[str, Any], browser_manager: BrowserManager):
+        self.config = config
+        self.browser_manager = browser_manager
+        self.ticket_creator = TicketCreator(config)
+        self.feishu_notifier = FeishuNotifier(config)
+        self.request_store = RakumaRequestStore(config)
+        self._attach_site_log()
+
+    def _attach_site_log(self) -> None:
+        site_id = str((self.config.get("_site") or {}).get("id") or "rakuma").strip() or "rakuma"
+        try:
+            from src.utils.site_logging import attach_site_file_logger, site_log_path
+
+            attach_site_file_logger(site_id, self.config)
+            self.logger.setLevel(logging.INFO)
+            self.logger.info("rakuma：站点日志已接入 file=%s", site_log_path(site_id, self.config))
+        except Exception as e:
+            self.logger.warning("rakuma：接入站点日志失败: %s", e)
+
+    def _is_dry_run(self) -> bool:
+        if self.config.get("_playbook_dry_run") or self.config.get("_rakuma_dry_run"):
+            return True
+        from src.utils.dev_test import stop_before_purchase
+
+        return bool(stop_before_purchase(self.config))
+
+    def _page_state(self, driver) -> str:
+        try:
+            return "url=%s" % ((driver.current_url or "").strip(),)
+        except Exception:
+            return "url=-"
+
+    def _summary(
+        self,
+        order: Dict[str, Any],
+        *,
+        success: bool = False,
+        failure_reason: str = "",
+        check_cart_requested: bool = False,
+        check_cart_response: str = "未请求",
+        add_no_requested: bool = False,
+        add_no_response: str = "未请求",
+        update_errors: Optional[List[str]] = None,
+        request_waiting: bool = False,
+    ) -> Dict[str, Any]:
+        d: Dict[str, Any] = {
+            "order_no": str(order.get("order_no") or order.get("order_id") or ""),
+            "success": success,
+            "payment_method": "rakuma_creditcard",
+            "failure_reason": failure_reason,
+            "check_cart_requested": check_cart_requested,
+            "check_cart_response": check_cart_response,
+            "add_no_requested": add_no_requested,
+            "add_no_response": add_no_response,
+            "update_errors": update_errors or [],
+        }
+        if request_waiting:
+            d["request_waiting"] = True
+        return d
+
+    def _fail(self, order: Dict[str, Any], messages: List[str], reason: str) -> None:
+        order_id = order.get("order_id", "未知")
+        user_id = order.get("user_id")
+        self.logger.warning("rakuma：订单 %s %s", order_id, reason)
+        for msg in messages:
+            self.logger.warning("  - %s", msg)
+        from src.utils.dev_test import skip_feishu, skip_side_effects
+
+        if skip_side_effects(self.config):
+            self.logger.info("rakuma：测试模式，跳过工单")
+        else:
+            try:
+                self.ticket_creator.create_ticket(order_id, messages, user_id=user_id)
+            except Exception as e:
+                self.logger.error("创建工单失败: %s", e)
+        if skip_feishu(self.config):
+            self.logger.info("rakuma：测试模式，跳过飞书")
+            return
+        try:
+            extra = (reason + "，已创建工单。") if reason else "已创建工单。"
+            self.feishu_notifier.notify_order_issue(
+                order_id, messages, user_id=user_id, extra=extra
+            )
+        except Exception as e:
+            self.logger.warning("飞书提醒失败: %s", e)
+
+    def process_order(self, order: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        order_id = order.get("order_id", "未知")
+        products: List[Dict[str, Any]] = list(order.get("products") or [])
+        self.logger.info(
+            "rakuma：开始订单 %s，商品数 %s dry_run=%s",
+            order_id,
+            len(products),
+            self._is_dry_run(),
+        )
+        if not products:
+            return False, self._summary(order, failure_reason="订单无商品")
+        if len(products) > 1:
+            self.logger.warning("rakuma 按单商品处理，本单含 %s 个商品，仅处理第一个", len(products))
+
+        product = products[0]
+        product_url = str(product.get("url") or "").strip()
+        item_id = extract_rakuma_item_id(product_url)
+        if not product_url or not item_id:
+            msg = "无法从商品 URL 解析 rakuma 商品: %s" % product_url
+            self._fail(order, [msg], "商品URL")
+            return False, self._summary(order, failure_reason=msg)
+
+        try:
+            self._ensure_login()
+        except Exception as e:
+            msg = "登录检查失败: %s" % e
+            self._fail(order, [msg], "登录")
+            return False, self._summary(order, failure_reason=msg)
+
+        driver = self.browser_manager.get_driver()
+        self.logger.info("rakuma：打开商品页 item=%s url=%s", item_id, product_url)
+        self.browser_manager.navigate(product_url)
+        time.sleep(2)
+        if not self._wait_url(driver, ("item.fril.jp/", "fril.jp/item/"), 15):
+            msg = "商品页未打开 %s" % self._page_state(driver)
+            self._fail(order, [msg, product_url], "商品页")
+            return False, self._summary(order, failure_reason=msg)
+
+        page_src = driver.page_source or ""
+        btn = self._buy_button(driver)
+        btn_text = self._el_text(btn)
+        approved = "取引ページへ" in btn_text
+        if (not approved) and self._page_has_any(page_src, SOLD_TEXTS):
+            msg = "商品不可购/已售出 item=%s url=%s" % (item_id, product_url)
+            if not self._is_dry_run():
+                self.request_store.consume(str(order_id), "sold", msg)
+            self._fail(order, [msg], "售罄")
+            return False, self._summary(order, failure_reason=msg)
+
+        name = self._product_name(driver) or str(product.get("name") or item_id)
+        page_price = self._product_price(driver)
+        self.logger.info("rakuma：商品页 name=%s price=%s %s", name, page_price or "-", self._page_state(driver))
+
+        has_direct = self._has_direct_buy_icon(driver)
+        self.logger.info(
+            "rakuma：商品页判断 すぐに購入可=%s 按钮=%s",
+            has_direct,
+            btn_text or "-",
+        )
+
+        if approved:
+            self.logger.info("rakuma：申请已通过，点击取引ページへ item=%s", item_id)
+            self._click(driver, btn, "取引ページへ")
+            time.sleep(3)
+            if not self._wait_payment_page(driver, 30):
+                msg = "点击取引ページへ后未进入付款页 %s" % self._page_state(driver)
+                self._fail(order, [msg], "付款页")
+                return False, self._summary(order, failure_reason=msg)
+            return self._pay_from_checkout(
+                order, product, driver, item_id, product_url, name, page_price
+            )
+
+        if "購入申請中" in btn_text:
+            if not self._is_dry_run():
+                self.request_store.upsert_waiting(
+                    order, item_id=item_id, product_url=product_url, note="購入申請中"
+                )
+            msg = "購入申請中，等待卖家通过 item=%s" % item_id
+            self.logger.info("rakuma：%s", msg)
+            return False, self._summary(order, failure_reason=msg, request_waiting=True)
+
+        if has_direct:
+            return self._buy_now(order, product, driver, item_id, product_url, name, page_price)
+
+        if btn is None:
+            msg = "商品页没有购买/申请按钮 item=%s %s" % (item_id, self._page_state(driver))
+            self._fail(order, [msg], "商品页")
+            return False, self._summary(order, failure_reason=msg)
+
+        self.logger.info("rakuma：无すぐに購入可，点击商品页按钮进入申请或结算 text=%s", btn_text or "-")
+        self._click(driver, btn, "商品页购买/申请按钮")
+        time.sleep(3)
+        landed = self._wait_any_url(
+            driver,
+            (
+                "/purchase/direct_payment",
+                "/purchase/request",
+                "/v2/purchase",
+                "/transaction",
+            ),
+            25,
+        )
+        if not landed:
+            msg = "点击商品页按钮后未进入申请或结算页 %s" % self._page_state(driver)
+            self._fail(order, [msg], "申请/结算")
+            return False, self._summary(order, failure_reason=msg)
+
+        if self._is_request_page(driver):
+            if self._is_dry_run():
+                msg = "付款前测试：该商品需要購入申請，测试不会提交申请 item=%s" % item_id
+                self.logger.info("rakuma：%s", msg)
+                return False, self._summary(order, failure_reason=msg)
+            return self._submit_request(order, driver, item_id, product_url)
+
+        if self._is_checkout_page(driver):
+            self.logger.info("rakuma：申请后或当前已可结算，转入直购付款")
+            return self._pay_from_checkout(
+                order, product, driver, item_id, product_url, name, page_price
+            )
+
+        msg = "点击后页面既不是申请页也不是结算页 %s" % self._page_state(driver)
+        self._fail(order, [msg], "申请/结算")
+        return False, self._summary(order, failure_reason=msg)
+
+    def watch_waiting_orders(self, skip_ids: Optional[set] = None) -> List[Dict[str, Any]]:
+        """回看已申请订单。skip_ids 为本轮已经处理过的 order_id。"""
+        skip = {str(x) for x in (skip_ids or set()) if x}
+        summaries: List[Dict[str, Any]] = []
+        waiting = self.request_store.list_waiting()
+        if not waiting:
+            return summaries
+        self.logger.info("rakuma：回看購入申請队列 %s 单", len(waiting))
+        for rec in waiting:
+            oid = str(rec.get("order_id") or "").strip()
+            if not oid or oid in skip:
+                continue
+            order = rec.get("order") if isinstance(rec.get("order"), dict) else {}
+            if not order.get("order_id"):
+                order = dict(order)
+                order["order_id"] = oid
+            if not order.get("products"):
+                url = str(rec.get("product_url") or "").strip()
+                order["products"] = [{"url": url, "goods_no": "", "quantity": 1}]
+            self.logger.info("rakuma：回看申请单 order=%s url=%s", oid, rec.get("product_url") or "-")
+            try:
+                ok, summary = self.process_order(order)
+            except Exception as e:
+                self.logger.error("rakuma：回看申请单异常 order=%s err=%s", oid, e, exc_info=True)
+                summary = self._summary(order, failure_reason="回看异常: %s" % e)
+                ok = False
+            summaries.append(summary)
+            if ok:
+                self.request_store.consume(oid, "ok", "购买完成")
+            elif not (summary or {}).get("request_waiting"):
+                self.request_store.touch(oid, str((summary or {}).get("failure_reason") or ""))
+        return summaries
+
+    def _buy_now(
+        self,
+        order: Dict[str, Any],
+        product: Dict[str, Any],
+        driver,
+        item_id: str,
+        product_url: str,
+        name: str,
+        page_price: Optional[int],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        btn = self._buy_button(driver)
+        if btn is None:
+            msg = "直购商品页没有購入に進む按钮 item=%s" % item_id
+            self._fail(order, [msg], "加购")
+            return False, self._summary(order, failure_reason=msg)
+        self.logger.info("rakuma：直购，点击購入に進む text=%s", self._el_text(btn) or "-")
+        self._click(driver, btn, "購入に進む")
+        time.sleep(3)
+        if not self._wait_url(driver, ("/purchase/direct_payment", "/v2/purchase"), 25):
+            msg = "点击購入に進む后未进入结算页 %s" % self._page_state(driver)
+            self._fail(order, [msg], "加购")
+            return False, self._summary(order, failure_reason=msg)
+        return self._pay_from_checkout(
+            order, product, driver, item_id, product_url, name, page_price
+        )
+
+    def _submit_request(
+        self,
+        order: Dict[str, Any],
+        driver,
+        item_id: str,
+        product_url: str,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        self.logger.info("rakuma：进入申请页 %s", self._page_state(driver))
+        open_btn = self._first_displayed(driver, "a#dialog-btn")
+        if open_btn is None:
+            open_btn = self._find_text_button(driver, "購入申請する")
+        if open_btn is None:
+            msg = "申请页找不到購入申請する %s" % self._page_state(driver)
+            self._fail(order, [msg], "購入申請")
+            return False, self._summary(order, failure_reason=msg)
+        self._click(driver, open_btn, "申请页購入申請する")
+        time.sleep(1.5)
+        modal_btn = self._wait_displayed(driver, "button.request-btn", 10)
+        if modal_btn is None:
+            msg = "申请弹窗找不到 button.request-btn %s" % self._page_state(driver)
+            self._fail(order, [msg], "購入申請")
+            return False, self._summary(order, failure_reason=msg)
+        self._click(driver, modal_btn, "弹窗購入申請する")
+        time.sleep(3)
+        self.browser_manager.navigate(product_url)
+        time.sleep(2)
+        btn_text = self._el_text(self._buy_button(driver))
+        self.logger.info("rakuma：申请后回商品页按钮=%s %s", btn_text or "-", self._page_state(driver))
+        if "購入申請中" not in btn_text:
+            msg = "提交申请后商品页按钮不是購入申請中，当前=%s" % (btn_text or "-")
+            self._fail(order, [msg, self._page_state(driver)], "購入申請")
+            return False, self._summary(order, failure_reason=msg)
+        self.request_store.upsert_waiting(
+            order, item_id=item_id, product_url=product_url, note="已提交購入申請"
+        )
+        msg = "已提交購入申請，等待卖家通过 item=%s" % item_id
+        self.logger.info("rakuma：%s", msg)
+        return False, self._summary(order, failure_reason=msg, request_waiting=True)
+
+    def _pay_from_checkout(
+        self,
+        order: Dict[str, Any],
+        product: Dict[str, Any],
+        driver,
+        item_id: str,
+        product_url: str,
+        name: str,
+        page_price: Optional[int],
+    ) -> Tuple[bool, Dict[str, Any]]:
+        time.sleep(2)
+        src = driver.page_source or ""
+        if self._page_has_any(src, RESTRICT_TEXTS):
+            self.logger.warning(
+                "rakuma：付款页有账号限制横幅，付款按钮仍在则继续 item=%s", item_id
+            )
+
+        pay_price = self._checkout_price(driver) or page_price
+        if not pay_price:
+            msg = "结算页未抓到支払金額 %s" % self._page_state(driver)
+            self._fail(order, [msg], "结算金额")
+            return False, self._summary(order, failure_reason=msg)
+        self.logger.info("rakuma：结算页支払金額=%s %s", pay_price, self._page_state(driver))
+
+        goods_no = str(product.get("goods_no") or product.get("no") or "").strip()
+        callback_product = {
+            "goods_id": str(product.get("goods_id") or "").strip(),
+            "goods_no": goods_no,
+            "shop_id": STORE_NAME,
+            "quantity": int(product.get("quantity") or 1),
+            "name": name,
+            "price": pay_price,
+            "url": product_url,
+        }
+        use_curl = bool((self.config.get("order_api") or {}).get("use_curl_for_order_api", True))
+        self.logger.info(
+            "rakuma：进入付款页后调用 addedCartCallbackSimple goods_no=%s price=%s",
+            goods_no or "(空)",
+            pay_price,
+        )
+        try:
+            ok_cb, cb_msg = send_added_cart_callback(
+                order,
+                callback_product,
+                config=self.config,
+                is_lack=0,
+                is_limit=0,
+                use_curl=use_curl,
+            )
+        except Exception as e:
+            msg = "加购回调异常: %s" % e
+            self._fail(order, [msg], "加购回调")
+            return False, self._summary(order, failure_reason=msg)
+        if not ok_cb:
+            msg = "addedCartCallbackSimple 未成功: %s" % (cb_msg or "-")
+            self._fail(order, [msg], "加购回调")
+            return False, self._summary(order, failure_reason=msg)
+
+        pay_err = self._walk_card_pay(driver)
+        if pay_err:
+            self._fail(order, [pay_err, self._page_state(driver)], "确认支付")
+            return False, self._summary(order, failure_reason=pay_err)
+
+        pay_price = self._checkout_price(driver) or pay_price
+        if not pay_price:
+            msg = "选卡后未抓到支払金額 %s" % self._page_state(driver)
+            self._fail(order, [msg], "结算金额")
+            return False, self._summary(order, failure_reason=msg)
+        callback_product["price"] = pay_price
+        self.logger.info("rakuma：选卡后支払金額=%s %s", pay_price, self._page_state(driver))
+
+        shot_url = self._shot_url(driver, order, "结算页截图")
+        goods_list = [
+            {
+                "No": goods_no,
+                "Num": int(product.get("quantity") or 1),
+                "StoreName": STORE_NAME,
+                "Price": pay_price,
+            }
+        ]
+        self.logger.info(
+            "rakuma：选卡后调用 checkCartGoodsSimple total=%s goods_no=%s",
+            pay_price,
+            goods_no or "(空)",
+        )
+        ok_chk, chk_err, chk_raw = check_cart_goods_simple(
+            order,
+            total=pay_price,
+            goods_fee=pay_price,
+            operate_fee=0,
+            screenshot_url=shot_url,
+            config=self.config,
+            goods_list_override=goods_list,
+            use_curl=use_curl,
+        )
+        if not ok_chk:
+            msg = chk_err or "checkCartGoodsSimple 失败"
+            self._fail(order, [msg], "结算校验")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response=(chk_raw or "")[:500],
+            )
+
+        open_err = self._open_confirm_modal(driver)
+        if open_err:
+            self._fail(order, [open_err, self._page_state(driver)], "确认购买")
+            return False, self._summary(
+                order,
+                failure_reason=open_err,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
+
+        confirm_btn = self._wait_displayed(driver, "button#payment-btn", 15)
+        if confirm_btn is None:
+            confirm_btn = self._find_text_button(driver, "確定する")
+        if confirm_btn is None:
+            msg = "确认弹窗找不到確定する %s" % self._page_state(driver)
+            self._fail(order, [msg], "确认购买")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
+
+        rakuma_order_no = self._rakuma_order_id(driver)
+        if rakuma_order_no:
+            self.logger.info("rakuma：付款页オーダーID=%s", rakuma_order_no)
+
+        if self._is_dry_run():
+            msg = "dry-run：已停在確定する前 %s" % self._page_state(driver)
+            self.logger.info("rakuma：%s", msg)
+            return True, self._summary(
+                order,
+                success=True,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
+
+        self.logger.info("rakuma：点击確定する")
+        self._click(driver, confirm_btn, "確定する")
+        time.sleep(3)
+        paid, pay_note = self._wait_paid(driver, order, 90)
+        if not paid:
+            msg = pay_note or ("点击確定する后未进入成功页 %s" % self._page_state(driver))
+            self._fail(order, [msg], "下单成功")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
+
+        purchase_no = rakuma_order_no or self._purchase_no(driver) or item_id
+        purchase_url = "https://fril.jp/item/%s" % item_id
+        credit = str(
+            (self.config.get("payment") or {}).get("add_no_credit_card") or CREDIT_CARD
+        ).strip() or CREDIT_CARD
+        self.logger.info("rakuma：调用 addNoCallbackSimple purchase_no=%s", purchase_no)
+        ok_add, add_err, add_raw = send_add_no_callback(
+            order,
+            [{"no": purchase_no, "url": purchase_url}],
+            credit_card=credit,
+            config=self.config,
+            use_curl=use_curl,
+        )
+        if not ok_add:
+            msg = add_err or "addNoCallbackSimple 失败"
+            self._fail(order, [msg], "完成回调")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+                add_no_requested=True,
+                add_no_response=(add_raw or "")[:500],
+            )
+
+        success_shot = self._shot_url(driver, order, "成功页截图")
+        update_errors: List[str] = []
+        ok_u, uerr = send_update_goods_no_callback(
+            order,
+            purchase_no,
+            [{"no": goods_no, "price": pay_price, "num": int(product.get("quantity") or 1)}],
+            success_shot,
+            STORE_NAME,
+            self.config,
+            use_curl=use_curl,
+        )
+        if not ok_u:
+            update_errors.append(uerr or "updateGoodsNoCallback 失败")
+            self.logger.warning("rakuma：updateGoodsNoCallback 失败: %s", uerr)
+
+        if not self._is_dry_run():
+            self.request_store.consume(str(order.get("order_id") or ""), "ok", "购买完成")
+        self.logger.info("rakuma：订单 %s 完成 purchase_no=%s", order.get("order_id"), purchase_no)
+        return True, self._summary(
+            order,
+            success=True,
+            check_cart_requested=True,
+            check_cart_response="ok",
+            add_no_requested=True,
+            add_no_response="ok",
+            update_errors=update_errors,
+        )
+
+    def _review_button(self, driver):
+        review_btn = self._first_displayed(driver, "a#dialog-btn")
+        if review_btn is None:
+            review_btn = self._first_displayed(driver, "#dialog-btn")
+        if review_btn is None:
+            return None
+        if "購入内容を確認する" not in self._el_text(review_btn):
+            return None
+        return review_btn
+
+    def _walk_card_pay(self, driver) -> str:
+        """选完信用卡并回到付款页。checkCart 在这一步之后、打开确认弹窗之前。"""
+        for _ in range(6):
+            url = driver.current_url or ""
+            self.logger.info("rakuma：支付步骤 %s", self._page_state(driver))
+            if self._first_displayed(driver, "button#payment-btn") is not None:
+                return ""
+            if "/purchase/select" in url:
+                card_btn = self._credit_card_button(driver)
+                if card_btn is None:
+                    return "支付方式页找不到クレジットカード按钮"
+                self._click(driver, card_btn, "クレジットカード")
+                time.sleep(3)
+                if not self._wait_url(driver, ("/purchase/card",), 20):
+                    return "点击クレジットカード后未进入选卡页 %s" % self._page_state(driver)
+                continue
+            if "/purchase/card" in url:
+                same_btn = self._first_displayed(driver, "button.card__same__next")
+                if same_btn is None:
+                    same_btn = self._first_displayed(driver, "button.creditcard-secondtime-button")
+                if same_btn is None:
+                    return "选卡页找不到前回のカードと同じものを利用"
+                self._click(driver, same_btn, "前回のカードと同じものを利用")
+                time.sleep(3)
+                if not self._wait_payment_page(driver, 25):
+                    return "使用上次的卡后未回到结算页 %s" % self._page_state(driver)
+                wait_end = time.time() + 10
+                while time.time() < wait_end and self._review_button(driver) is None:
+                    time.sleep(0.3)
+                continue
+            if self._is_checkout_page(driver):
+                if self._review_button(driver) is not None:
+                    self.logger.info("rakuma：已选好支付方式，准备核对金额")
+                    return ""
+                open_btn = self._first_displayed(
+                    driver, "button.payment_method_selection__btn-before"
+                )
+                if open_btn is None:
+                    open_btn = self._find_text_button(driver, "選択してください")
+                if open_btn is None:
+                    return "结算页找不到選択してください，也还不能确认购买"
+                self._click(driver, open_btn, "選択してください")
+                time.sleep(3)
+                if not self._wait_url(driver, ("/purchase/select",), 20):
+                    return "点击選択してください后未进入支付方式页 %s" % self._page_state(driver)
+                continue
+            return "当前不在 rakuma 支付流程页 %s" % self._page_state(driver)
+        return "支付步骤超过预期次数 %s" % self._page_state(driver)
+
+    def _open_confirm_modal(self, driver) -> str:
+        if self._first_displayed(driver, "button#payment-btn") is not None:
+            return ""
+        review_btn = self._review_button(driver)
+        if review_btn is None:
+            return "选卡并核对金额后，購入内容を確認する仍不可点 %s" % self._page_state(driver)
+        self._click(driver, review_btn, "購入内容を確認する")
+        time.sleep(1.5)
+        if self._wait_displayed(driver, "button#payment-btn", 15) is None:
+            return "点击購入内容を確認する后未出现確定する"
+        return ""
+
+    def _ensure_login(self) -> None:
+        driver = self.browser_manager.get_driver()
+        if self._looks_logged_in(driver):
+            self.logger.info("rakuma：已看到マイページ，跳过登录")
+            return
+        self.logger.info("rakuma：打开首页检查登录")
+        self.browser_manager.navigate(LOGIN_URL)
+        time.sleep(2)
+        if self._looks_logged_in(driver):
+            self.logger.info("rakuma：首页已登录")
+            return
+        cfg_login = self.config.get("login") if isinstance(self.config.get("login"), dict) else {}
+        email = str(cfg_login.get("email") or "").strip()
+        password = str(cfg_login.get("password") or "").strip()
+        if not email or not password:
+            self.logger.warning("rakuma：未见登录态，且 config.yaml 未填账密，请先手动登录")
+            return
+        self.logger.warning("rakuma：自动填账密未作为主路径，请优先用手动登录保持会话")
+
+    def _looks_logged_in(self, driver) -> bool:
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            return False
+        return ("マイページ" in src) or ("/mypage" in src)
+
+    def _has_direct_buy_icon(self, driver) -> bool:
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, "div.item__icon.request-required")
+        except Exception:
+            return False
+        for el in els:
+            text = self._el_text(el)
+            if "すぐに購入可" in text or text == "":
+                if self._displayed(el):
+                    return True
+        return False
+
+    def _buy_button(self, driver):
+        for css in ("p.sell-btn-fixed a.btn_buy", "a.btn_buy", "a.ga-item-buybutton"):
+            el = self._first_displayed(driver, css)
+            if el is not None:
+                return el
+        return None
+
+    def _product_name(self, driver) -> str:
+        for css in ("h1", ".item__name"):
+            el = self._first_displayed(driver, css)
+            text = self._el_text(el)
+            if text:
+                return text
+        return ""
+
+    def _product_price(self, driver) -> Optional[int]:
+        for css in ("span.item__price", "span.item__value"):
+            el = self._first_displayed(driver, css)
+            n = _yen_int(self._el_text(el))
+            if n:
+                return n
+        return _yen_int(driver.page_source or "")
+
+    def _checkout_price(self, driver) -> Optional[int]:
+        xpath = (
+            "//div[contains(@class,'row')][./div[normalize-space()='支払金額']]"
+            "/div[contains(@class,'right-align')]"
+        )
+        try:
+            els = driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            els = []
+        for el in els:
+            n = _yen_int(self._el_text(el))
+            if n:
+                return n
+        return None
+
+    def _credit_card_button(self, driver):
+        xpath = "//button[contains(@class,'payment-arr')][.//*[normalize-space()='クレジットカード']]"
+        try:
+            els = driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            els = []
+        for el in els:
+            if self._displayed(el):
+                return el
+        return None
+
+    def _is_request_page(self, driver) -> bool:
+        url = driver.current_url or ""
+        if "/purchase/request" in url:
+            return True
+        try:
+            body = driver.find_element(By.TAG_NAME, "body")
+            bid = (body.get_attribute("id") or "").strip()
+            if bid == "purchases_request_item":
+                return True
+        except Exception:
+            pass
+        src = driver.page_source or ""
+        return "商品の購入申請" in src and "購入申請する" in src
+
+    def _body_id(self, driver) -> str:
+        try:
+            body = driver.find_element(By.TAG_NAME, "body")
+            return (body.get_attribute("id") or "").strip()
+        except Exception:
+            return ""
+
+    def _is_checkout_page(self, driver) -> bool:
+        url = driver.current_url or ""
+        bid = self._body_id(driver)
+        if bid in ("purchases_direct_payment", "purchases_payment_item"):
+            return True
+        if "/purchase/request" in url:
+            return False
+        return (
+            "/purchase/direct_payment" in url
+            or "/purchase/payment" in url
+            or ("/v2/purchase" in url and "/purchase/select" not in url and "/purchase/card" not in url)
+        )
+
+    def _wait_payment_page(self, driver, timeout: float) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            self._focus_relevant_window(driver)
+            if self._is_checkout_page(driver):
+                src = ""
+                try:
+                    src = driver.page_source or ""
+                except Exception:
+                    src = ""
+                if (
+                    "支払金額" in src
+                    or "選択してください" in src
+                    or "購入内容を確認する" in src
+                    or "商品代金をお支払いください" in src
+                ):
+                    self.logger.info("rakuma：到达付款页 %s body=%s", self._page_state(driver), self._body_id(driver) or "-")
+                    return True
+            time.sleep(0.4)
+        self.logger.warning("rakuma：等待付款页超时 %s", self._page_state(driver))
+        return False
+
+    def _is_success_page(self, driver) -> bool:
+        if self._body_id(driver) == "result_show":
+            return True
+        url = driver.current_url or ""
+        src = ""
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        return any(x in url for x in SUCCESS_URLS) or self._page_has_any(src, SUCCESS_TEXTS)
+
+    def _is_threeds_page(self, driver) -> bool:
+        url = (driver.current_url or "").lower()
+        if any(x in url for x in THREEDS_URLS):
+            return True
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        return self._page_has_any(src, THREEDS_TEXTS)
+
+    def _focus_relevant_window(self, driver) -> None:
+        try:
+            handles = list(driver.window_handles or [])
+            current = driver.current_window_handle
+        except Exception:
+            return
+        success_handle = ""
+        threeds_handle = ""
+        for handle in handles:
+            try:
+                driver.switch_to.window(handle)
+            except Exception:
+                continue
+            if self._is_success_page(driver):
+                success_handle = handle
+                break
+            if self._is_threeds_page(driver):
+                threeds_handle = handle
+        target = success_handle or threeds_handle or current
+        try:
+            driver.switch_to.window(target)
+        except Exception:
+            pass
+
+    def _wait_paid(self, driver, order: Dict[str, Any], timeout: float) -> Tuple[bool, str]:
+        """等到成功页。遇到 3DS 时发一次飞书，留在当前页等人把验证码填进去。"""
+        end = time.time() + timeout
+        threeds_deadline = 0.0
+        notified = False
+        while time.time() < max(end, threeds_deadline):
+            self._focus_relevant_window(driver)
+            if self._is_success_page(driver):
+                self.logger.info(
+                    "rakuma：支付成功页 body=%s %s",
+                    self._body_id(driver) or "-",
+                    self._page_state(driver),
+                )
+                return True, ""
+            if self._is_threeds_page(driver):
+                if threeds_deadline <= 0:
+                    threeds_deadline = time.time() + 480
+                    self.logger.warning(
+                        "rakuma：进入 3DS，等待人工输入ワンタイムパスワード %s",
+                        self._page_state(driver),
+                    )
+                if not notified:
+                    notified = True
+                    self._notify_threeds(order)
+            time.sleep(1.0)
+        if threeds_deadline:
+            return False, "3DS 等待超时，未看到支付成功页 %s" % self._page_state(driver)
+        return False, "点击確定する后未进入成功页 %s" % self._page_state(driver)
+
+    def _notify_threeds(self, order: Dict[str, Any]) -> None:
+        from src.utils.dev_test import skip_feishu
+
+        if skip_feishu(self.config):
+            self.logger.info("rakuma：测试模式，跳过 3DS 飞书提醒")
+            return
+        try:
+            self.feishu_notifier.notify_order_issue(
+                order.get("order_id", "未知"),
+                [
+                    "浏览器已进入银行卡 3DS。",
+                    "请把飞书群里这一单的ワンタイムパスワード填进当前页面，再点送信。",
+                    "程序会继续等到「クレジットカード払いを受け付けました」，这一步先不建工单。",
+                ],
+                user_id=order.get("user_id"),
+                extra="3DS 待人工输入验证码",
+            )
+        except Exception as e:
+            self.logger.warning("rakuma：3DS 飞书提醒失败: %s", e)
+
+    def _rakuma_order_id(self, driver) -> str:
+        try:
+            els = driver.find_elements(
+                By.XPATH,
+                "//span[contains(@class,'caption-text') and contains(normalize-space(),'オーダーID')]"
+                "/ancestor::div[contains(@class,'row')][1]/following-sibling::div[contains(@class,'row')][1]"
+                "//p[contains(@class,'large-text')]",
+            )
+        except Exception:
+            els = []
+        for el in els:
+            text = re.sub(r"\D", "", self._el_text(el))
+            if len(text) >= 6:
+                return text
+        try:
+            src = driver.page_source or ""
+        except Exception:
+            src = ""
+        m = re.search(r"オーダーID[\s\S]{0,400}?(\d{6,12})", src)
+        return m.group(1) if m else ""
+
+    def _purchase_no(self, driver) -> str:
+        src = driver.page_source or ""
+        for pat in (
+            r"取引番号[^A-Za-z0-9]{0,12}([A-Za-z0-9_-]{6,})",
+            r"注文番号[^A-Za-z0-9]{0,12}([A-Za-z0-9_-]{6,})",
+        ):
+            m = re.search(pat, src)
+            if m:
+                return m.group(1)
+        url = driver.current_url or ""
+        m = _NUM_ITEM_RE.search(url)
+        if m:
+            return m.group(1)
+        return extract_rakuma_item_id(url)
+
+    def _shot_url(self, driver, order: Dict[str, Any], reason: str) -> str:
+        if self._is_dry_run():
+            return "https://example.local/rakuma/dryrun.png"
+        path = None
+        uploaded = ""
+        try:
+            path = take_full_page_screenshot(driver)
+            uploaded = upload_screenshot_get_url(path, self.config) or ""
+        except Exception as e:
+            self.logger.warning("rakuma：%s 截图/上传异常: %s", reason, e)
+        finally:
+            if path:
+                try:
+                    import os
+
+                    os.remove(path)
+                except Exception:
+                    pass
+        shot_url, used_placeholder = screenshot_url_or_placeholder(uploaded, self.config)
+        if used_placeholder:
+            self.logger.warning("rakuma：%s 截图上传失败，使用占位图继续提交接口", reason)
+        return shot_url
+
+    def _click(self, driver, el, label: str) -> None:
+        text = self._el_text(el)
+        self.logger.info("rakuma：点击 %s text=%s %s", label, text or "-", self._page_state(driver))
+        try:
+            driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+        except Exception:
+            pass
+        try:
+            el.click()
+        except Exception:
+            driver.execute_script("arguments[0].click();", el)
+
+    def _first_displayed(self, driver, css: str):
+        try:
+            els = driver.find_elements(By.CSS_SELECTOR, css)
+        except Exception:
+            return None
+        for el in els:
+            if self._displayed(el):
+                return el
+        return None
+
+    def _wait_displayed(self, driver, css: str, timeout: float):
+        end = time.time() + timeout
+        while time.time() < end:
+            el = self._first_displayed(driver, css)
+            if el is not None:
+                return el
+            time.sleep(0.3)
+        return None
+
+    def _find_text_button(self, driver, text: str):
+        xpath = (
+            "//*[self::a or self::button][contains(normalize-space(), '%s')]" % text
+        )
+        try:
+            els = driver.find_elements(By.XPATH, xpath)
+        except Exception:
+            return None
+        for el in els:
+            if self._displayed(el):
+                return el
+        return None
+
+    def _wait_url(self, driver, needles: Tuple[str, ...], timeout: float) -> bool:
+        return self._wait_any_url(driver, needles, timeout)
+
+    def _wait_any_url(self, driver, needles: Tuple[str, ...], timeout: float) -> bool:
+        end = time.time() + timeout
+        while time.time() < end:
+            cur = driver.current_url or ""
+            if any(n in cur for n in needles):
+                self.logger.info("rakuma：到达 %s", self._page_state(driver))
+                return True
+            time.sleep(0.4)
+        self.logger.warning("rakuma：等待 URL %s 超时 %s", list(needles), self._page_state(driver))
+        return False
+
+    def _displayed(self, el) -> bool:
+        try:
+            return bool(el.is_displayed())
+        except Exception:
+            return False
+
+    def _el_text(self, el) -> str:
+        if el is None:
+            return ""
+        try:
+            return " ".join((el.text or "").split())
+        except Exception:
+            return ""
+
+    def _page_has_any(self, src: str, texts: Tuple[str, ...]) -> bool:
+        blob = src or ""
+        return any(t in blob for t in texts if t)

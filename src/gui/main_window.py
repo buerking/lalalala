@@ -5,7 +5,7 @@
 import logging
 import threading
 import tkinter as tk
-from tkinter import messagebox, ttk, scrolledtext
+from tkinter import messagebox, simpledialog, ttk, scrolledtext
 from typing import Any, Callable, Dict, List, Optional, Union
 
 from src.config.config_loader import ConfigLoader
@@ -234,6 +234,10 @@ class MainWindow:
                     bf, text="处理 PayPay 队列（手动）", width=18, state=tk.NORMAL
                 )
                 pay_btn.pack(fill=tk.X, pady=(8, 0))
+            test_btn: Optional[ttk.Button] = None
+            if runner.adapter == "rakuma" or runner.site_id == "rakuma":
+                test_btn = ttk.Button(bf, text="付款前测试", width=18)
+                test_btn.pack(fill=tk.X, pady=(8, 0))
 
             log_fr = ttk.LabelFrame(tab, text="日志", padding=6)
             log_fr.grid(row=0, column=1, rowspan=3, sticky=(tk.W, tk.E, tk.N, tk.S))
@@ -274,6 +278,7 @@ class MainWindow:
                 "login_btn": lb,
                 "close_browser_btn": cb,
                 "paypay_btn": pay_btn,
+                "prepay_btn": test_btn,
                 "log_text": log_tx,
             }
             self._site_tabs.append(ctx)
@@ -284,6 +289,8 @@ class MainWindow:
             cb.config(command=lambda c=ctx: self._site_close_project_browser(c))
             if pay_btn is not None:
                 pay_btn.config(command=lambda c=ctx: self._site_paypay_manual(c))
+            if test_btn is not None:
+                test_btn.config(command=lambda c=ctx: self._site_rakuma_prepay_test(c))
 
         outer.columnconfigure(0, weight=1)
         outer.rowconfigure(1, weight=1)
@@ -566,6 +573,37 @@ class MainWindow:
         r: SiteRunner = ctx["runner"]
         # 允许调度运行中点击：互斥由 SiteRunner._begin_manual_batch 保证
         r.process_paypay_manual()
+
+    def _site_rakuma_prepay_test(self, ctx: Dict[str, Any]) -> None:
+        r: SiteRunner = ctx["runner"]
+        url = simpledialog.askstring(
+            "rakuma 付款前测试",
+            "请输入商品链接。\n程序会打开该商品，走到「確定する」前停止，不会真正付款。\n"
+            "需要購入申請的商品只会打开申请页，不会提交申请。",
+            parent=self.root,
+        )
+        if url is None:
+            return
+        url = str(url).strip()
+        if not url:
+            messagebox.showwarning("付款前测试", "请输入商品链接")
+            return
+        if "fril.jp" not in url and "item.fril.jp" not in url:
+            messagebox.showwarning("付款前测试", "请输入 rakuma 商品链接")
+            return
+        btn = ctx.get("prepay_btn")
+        if btn is not None:
+            btn.config(state=tk.DISABLED)
+
+        def on_done(ok: bool, msg: str) -> None:
+            if btn is not None:
+                btn.config(state=tk.NORMAL)
+            if ok:
+                messagebox.showinfo("付款前测试完成", msg)
+            else:
+                messagebox.showwarning("付款前测试未完成", msg)
+
+        r.run_rakuma_prepay_test(url, on_done=on_done)
 
     def _update_status(self) -> None:
         if self.multi_mode:

@@ -50,6 +50,8 @@ def merge_site_config(global_cfg: Dict[str, Any], site: Dict[str, Any]) -> Dict[
 
     site_id = (site.get("id") or "default").strip() or "default"
     adapter = (site.get("adapter") or "surugaya").strip()
+    if site_id == "rakuma":
+        adapter = "rakuma"
     out["_site"] = {
         "id": site_id,
         "adapter": adapter,
@@ -57,6 +59,13 @@ def merge_site_config(global_cfg: Dict[str, Any], site: Dict[str, Any]) -> Dict[
         "manual_login_url": (site.get("manual_login_url") or "").strip(),
     }
     out["_log_namespace"] = site_id
+    if adapter == "rakuma":
+        _apply_rakuma_defaults(out, site)
+        if not out["_site"].get("manual_login_url"):
+            out["_site"]["manual_login_url"] = "https://fril.jp/"
+        if not out["_site"].get("display_name") or out["_site"].get("display_name") == site_id:
+            out["_site"]["display_name"] = str(site.get("display_name") or "rakuma").strip() or "rakuma"
+        return out
     if adapter == "playbook":
         try:
             from src.config.playbook_path import ensure_playbook_importable
@@ -74,6 +83,31 @@ def merge_site_config(global_cfg: Dict[str, Any], site: Dict[str, Any]) -> Dict[
             out["_playbook"] = {}
             out["_playbook_error"] = str(e)
     return out
+
+
+def _apply_rakuma_defaults(out: Dict[str, Any], site: Dict[str, Any]) -> None:
+    """rakuma 走写死处理器；身份和浏览器目录不沿用全局骏河屋/乐天配置。"""
+    site_browser = site.get("browser") if isinstance(site.get("browser"), dict) else {}
+    browser = dict(out.get("browser") or {})
+    browser["user_data_dir"] = (
+        str(site_browser.get("user_data_dir") or "").strip()
+        or "data/chrome_user_data_rakuma"
+    )
+    out["browser"] = browser
+
+    site_api = site.get("order_api") if isinstance(site.get("order_api"), dict) else {}
+    api = dict(out.get("order_api") or {})
+    api["pc_mark"] = str(site_api.get("pc_mark") or "rakuma").strip() or "rakuma"
+    groups = site_api.get("get_order_list_group_ids")
+    api["get_order_list_group_ids"] = groups or [225]
+    out["order_api"] = api
+
+    site_pay = site.get("payment") if isinstance(site.get("payment"), dict) else {}
+    payment = dict(out.get("payment") or {})
+    payment["add_no_credit_card"] = (
+        str(site_pay.get("add_no_credit_card") or "").strip() or "GMO2167"
+    )
+    out["payment"] = payment
 
 
 def list_site_entries(global_cfg: Dict[str, Any]) -> List[Dict[str, Any]]:

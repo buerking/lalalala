@@ -133,6 +133,12 @@ class OrderProcessor(LoggerMixin):
             yp = YahooFleaMarketOrderProcessor(self.config, self.browser_manager)
             return yp.process_order(order)
 
+        if adapter == "rakuma":
+            from src.order.rakuma_processor import RakumaOrderProcessor
+
+            rk = RakumaOrderProcessor(self.config, self.browser_manager)
+            return rk.process_order(order)
+
         if adapter == "playbook":
             from src.config.playbook_path import ensure_playbook_importable
 
