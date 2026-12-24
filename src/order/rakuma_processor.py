@@ -539,8 +539,16 @@ class RakumaOrderProcessor(LoggerMixin):
             )
 
         rakuma_order_no = self._rakuma_order_id(driver)
+        direct_pay = self._body_id(driver) == "purchases_direct_payment" or (
+            "direct_payment" in (driver.current_url or "")
+        )
         if rakuma_order_no:
             self.logger.info("rakuma：付款页9位オーダーID=%s", rakuma_order_no)
+        elif direct_pay:
+            self.logger.info(
+                "rakuma：直购付款页付款前没有オーダーID，成功页再取 %s",
+                self._page_state(driver),
+            )
         else:
             msg = "付款页未抓到9位オーダーID，未点击確定する %s" % self._page_state(driver)
             self._fail(order, [msg], "订单号")
@@ -569,6 +577,20 @@ class RakumaOrderProcessor(LoggerMixin):
         if not paid:
             msg = pay_note or ("点击確定する后未进入成功页 %s" % self._page_state(driver))
             self._fail(order, [msg], "下单成功")
+            return False, self._summary(
+                order,
+                failure_reason=msg,
+                check_cart_requested=True,
+                check_cart_response="ok",
+            )
+
+        success_order_no = self._rakuma_order_id(driver)
+        if success_order_no:
+            rakuma_order_no = success_order_no
+            self.logger.info("rakuma：成功页9位オーダーID=%s", rakuma_order_no)
+        if not rakuma_order_no:
+            msg = "支付已成功，但成功页未抓到9位オーダーID，未调用 addNo %s" % self._page_state(driver)
+            self._fail(order, [msg], "订单号")
             return False, self._summary(
                 order,
                 failure_reason=msg,
@@ -1018,7 +1040,7 @@ class RakumaOrderProcessor(LoggerMixin):
         return self._summary(order, failure_reason=msg)
 
     def _rakuma_order_id(self, driver) -> str:
-        """付款页「オーダーID」下的 9 位数字。不用商品链接，也不用表单里另一个 order_id。"""
+        """只认 9 位オーダーID。直购付款页付款前没有这个号，成功页看 ratOrderId。不用商品 ID。"""
         try:
             els = driver.find_elements(
                 By.XPATH,
@@ -1033,10 +1055,29 @@ class RakumaOrderProcessor(LoggerMixin):
             if len(text) == 9:
                 return text
         try:
+            rat = driver.find_element(By.ID, "ratOrderId")
+            text = re.sub(r"\D", "", rat.get_attribute("value") or "")
+            if len(text) == 9:
+                return text
+        except Exception:
+            pass
+        try:
             src = driver.page_source or ""
         except Exception:
             src = ""
         m = re.search(r"オーダーID[\s\S]{0,400}?(\d{9})(?!\d)", src)
+        if m:
+            return m.group(1)
+        m = re.search(
+            r'id=["\']ratOrderId["\'][^>]*value=["\'](\d{9})["\']',
+            src,
+        )
+        if m:
+            return m.group(1)
+        m = re.search(
+            r'value=["\'](\d{9})["\'][^>]*id=["\']ratOrderId["\']',
+            src,
+        )
         return m.group(1) if m else ""
 
     def _shot_url(self, driver, order: Dict[str, Any], reason: str) -> str:
