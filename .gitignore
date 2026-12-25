@@ -2,6 +2,7 @@
 *
 # 但保留 Git 自身与必要工程文件
 !.gitignore
+!LICENSE
 !main.py
 !src/
 !src/**
