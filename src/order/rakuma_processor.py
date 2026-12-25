@@ -22,6 +22,7 @@ from src.browser.browser_manager import BrowserManager
 from src.notification.feishu_notifier import FeishuNotifier
 from src.notification.ticket_creator import TicketCreator
 from src.order.add_no_callback import send_add_no_callback
+from src.order.add_order_log import send_add_order_log_simple
 from src.order.added_cart_callback import send_added_cart_callback
 from src.order.cancel_order import send_cancel_order_simple
 from src.order.rakuma_request_store import RakumaRequestStore
@@ -82,7 +83,13 @@ SUCCESS_TEXTS = (
     "購入が完了",
     "取引が始まりました",
 )
-SUCCESS_URLS = ("/trade/buyer", "result_card")
+PAY_FAIL_TEXTS = (
+    "カード決済の受付に失敗しました",
+    "支払い方法を選択しなおしてください",
+)
+REQUEST_APPLY_USER_LOG = (
+    "该订单需要申请购买，已为您申请，卖家同意申请后，将自动为您购买。——rakuma自动下单试行版"
+)
 
 
 def extract_rakuma_item_id(url: str) -> str:
@@ -252,10 +259,7 @@ class RakumaOrderProcessor(LoggerMixin):
             return False, self._summary(order, failure_reason=msg)
 
         driver = self.browser_manager.get_driver()
-        self.logger.info("rakuma：打开商品页 item=%s url=%s", item_id, product_url)
-        self.browser_manager.navigate(product_url)
-        time.sleep(2)
-        if not self._wait_url(driver, ("item.fril.jp/", "fril.jp/item/"), 15):
+        if not self._open_product_page(driver, product_url, item_id):
             msg = "商品页未打开 %s" % self._page_state(driver)
             self._fail(order, [msg, product_url], "商品页")
             return False, self._summary(order, failure_reason=msg)
@@ -466,6 +470,7 @@ class RakumaOrderProcessor(LoggerMixin):
             order, item_id=item_id, product_url=product_url, note="已提交購入申請"
         )
         self._remember_title(order, self._product_title(driver))
+        self._write_request_apply_log(order)
         msg = "已提交購入申請，等待卖家通过 item=%s" % item_id
         self.logger.info("rakuma：%s", msg)
         return False, self._summary(order, failure_reason=msg, request_waiting=True)
@@ -1120,16 +1125,29 @@ class RakumaOrderProcessor(LoggerMixin):
         self.logger.warning("rakuma：等待付款页超时 %s", self._page_state(driver))
         return False
 
-    def _is_success_page(self, driver) -> bool:
-        if self._body_id(driver) == "result_show":
-            return True
-        url = driver.current_url or ""
+    def _page_blob(self, driver) -> str:
+        url = ""
         src = ""
+        try:
+            url = driver.current_url or ""
+        except Exception:
+            url = ""
         try:
             src = driver.page_source or ""
         except Exception:
             src = ""
-        return any(x in url for x in SUCCESS_URLS) or self._page_has_any(src, SUCCESS_TEXTS)
+        return "%s\n%s" % (url, src)
+
+    def _is_pay_failed_page(self, driver) -> bool:
+        blob = self._page_blob(driver)
+        if "error_messages" in blob:
+            return True
+        return self._page_has_any(blob, PAY_FAIL_TEXTS)
+
+    def _is_success_page(self, driver) -> bool:
+        if self._is_pay_failed_page(driver):
+            return False
+        return self._page_has_any(self._page_blob(driver), SUCCESS_TEXTS)
 
     def _is_threeds_page(self, driver) -> bool:
         url = (driver.current_url or "").lower()
@@ -1172,6 +1190,10 @@ class RakumaOrderProcessor(LoggerMixin):
         notified = False
         while True:
             self._focus_relevant_window(driver)
+            if self._is_pay_failed_page(driver):
+                msg = "卡支付受理失败 %s" % self._page_state(driver)
+                self.logger.warning("rakuma：%s", msg)
+                return False, msg
             if self._is_success_page(driver):
                 self.logger.info(
                     "rakuma：支付成功页 body=%s %s",
@@ -1415,6 +1437,60 @@ class RakumaOrderProcessor(LoggerMixin):
             if self._displayed(el):
                 return el
         return None
+
+    def _open_product_page(self, driver, product_url: str, item_id: str) -> bool:
+        """打开本单商品页。上一单若停在成功页，加载超时后要重开，不能把旧页当成本单商品页。"""
+        for attempt in (1, 2):
+            self.logger.info(
+                "rakuma：打开商品页 item=%s url=%s 第%s次", item_id, product_url, attempt
+            )
+            self.browser_manager.navigate(product_url)
+            time.sleep(2)
+            if self._wait_url(driver, ("item.fril.jp/", "fril.jp/item/"), 15):
+                cur = ""
+                try:
+                    cur = driver.current_url or ""
+                except Exception:
+                    cur = ""
+                if item_id and item_id in cur:
+                    return True
+                self.logger.warning(
+                    "rakuma：打开后不是本单商品页，期望 item=%s %s",
+                    item_id,
+                    self._page_state(driver),
+                )
+            if attempt == 1:
+                self.logger.warning(
+                    "rakuma：商品页未打开，重试 item=%s %s",
+                    item_id,
+                    self._page_state(driver),
+                )
+        return False
+
+    def _write_request_apply_log(self, order: Dict[str, Any]) -> None:
+        if self._is_dry_run():
+            return
+        use_curl = bool((self.config.get("order_api") or {}).get("use_curl_for_order_api", True))
+        try:
+            ok, err, _ = send_add_order_log_simple(
+                order,
+                REQUEST_APPLY_USER_LOG,
+                self.config,
+                use_curl=use_curl,
+            )
+        except Exception as e:
+            self.logger.warning("rakuma：申请后写订单日志异常 order=%s err=%s", order.get("order_id"), e)
+            return
+        if ok:
+            self.logger.info(
+                "rakuma：已写入申请购买订单日志 order=%s", order.get("order_id")
+            )
+        else:
+            self.logger.warning(
+                "rakuma：申请后写订单日志失败 order=%s err=%s",
+                order.get("order_id"),
+                err or "-",
+            )
 
     def _wait_url(self, driver, needles: Tuple[str, ...], timeout: float) -> bool:
         return self._wait_any_url(driver, needles, timeout)
