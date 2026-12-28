@@ -66,6 +66,14 @@ _CARD_LAST4_RE = re.compile(
     re.IGNORECASE,
 )
 SOLD_TEXTS = ("売り切れました", "コピーして出品する")
+DELETED_PAGE_TEXTS = (
+    "お探しのページは見つかりませんでした",
+    "アドレスが間違っているか、ページが移動した可能性があります",
+)
+DELETED_CANCEL_REASON = "商品页已删除或不存在"
+DELETED_USER_LOG = (
+    "该商品页面已不存在，卖家可能已下架或删除商品。"
+)
 RESTRICT_TEXTS = (
     "アカウントが制限されています",
     "購入ができるユーザーが制限されています",
@@ -263,6 +271,9 @@ class RakumaOrderProcessor(LoggerMixin):
             msg = "商品页未打开 %s" % self._page_state(driver)
             self._fail(order, [msg, product_url], "商品页")
             return False, self._summary(order, failure_reason=msg)
+
+        if self._is_deleted_item_page(driver):
+            return self._handle_deleted_item(order, item_id, product_url)
 
         mismatch = self._product_mismatch(driver, product, item_id)
         if mismatch:
@@ -889,6 +900,66 @@ class RakumaOrderProcessor(LoggerMixin):
                 if iid and iid.lower() not in {x.lower() for x in found}:
                     found.append(iid)
         return found
+
+    def _is_deleted_item_page(self, driver) -> bool:
+        """卖家删除商品后，原链接会落到「ページは見つかりませんでした」。按页面正文判断，不用浏览器标题。"""
+        blob = self._page_blob(driver)
+        if self._page_has_any(blob, DELETED_PAGE_TEXTS):
+            return True
+        return "not-found-message" in blob and "見つかりませんでした" in blob
+
+    def _handle_deleted_item(
+        self,
+        order: Dict[str, Any],
+        item_id: str,
+        product_url: str,
+    ) -> Tuple[bool, Dict[str, Any]]:
+        oid = str(order.get("order_id") or "").strip()
+        msg = "商品页已删除或不存在 item=%s url=%s" % (item_id, product_url)
+        self.logger.warning("rakuma：%s", msg)
+        if self._is_dry_run():
+            self._fail(order, [msg, "试运行不调用删单"], "商品已删除")
+            return False, self._summary(order, failure_reason=msg)
+
+        use_curl = bool((self.config.get("order_api") or {}).get("use_curl_for_order_api", True))
+        try:
+            ok, err, raw = send_cancel_order_simple(
+                order,
+                self.config,
+                reason=DELETED_CANCEL_REASON,
+                use_curl=use_curl,
+            )
+        except Exception as e:
+            ok, err, raw = False, "调用异常: %s" % e, ""
+
+        if ok:
+            user_log = DELETED_USER_LOG + "已为您删单退款。"
+            cancel_note = "已调用 cancelOrderSimple 取消订单"
+        else:
+            user_log = DELETED_USER_LOG + "自动删单退款尚未成功，客服将尽快处理。"
+            cancel_note = "cancelOrderSimple 失败: %s" % (err or "-")
+            if raw:
+                cancel_note = "%s 响应: %s" % (cancel_note, str(raw)[:300])
+
+        try:
+            log_ok, log_err, _ = send_add_order_log_simple(
+                order, user_log, self.config, use_curl=use_curl
+            )
+        except Exception as e:
+            log_ok, log_err = False, str(e)
+        if log_ok:
+            self.logger.info("rakuma：已写入商品删除订单日志 order=%s", oid or "-")
+        else:
+            self.logger.warning(
+                "rakuma：商品删除订单日志写入失败 order=%s err=%s",
+                oid or "-",
+                log_err or "-",
+            )
+
+        if ok and oid:
+            self.request_store.consume(oid, "sold", "商品页已删除，已取消")
+        self._fail(order, [msg, cancel_note, user_log], "商品已删除")
+        return False, self._summary(order, failure_reason=msg)
 
     def _product_mismatch(self, driver, product: Dict[str, Any], item_id: str) -> str:
         """当前页必须是这单商品。链接或标题对不上时返回原因，对上返回空串。"""
