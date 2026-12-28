@@ -20,11 +20,11 @@ from selenium.webdriver.common.by import By
 
 from src.browser.browser_manager import BrowserManager
 from src.notification.feishu_notifier import FeishuNotifier
-from src.notification.ticket_creator import TicketCreator
 from src.order.add_no_callback import send_add_no_callback
 from src.order.add_order_log import send_add_order_log_simple
 from src.order.added_cart_callback import send_added_cart_callback
 from src.order.cancel_order import send_cancel_order_simple
+from src.order.create_work_order import send_create_work_order, work_order_title
 from src.order.rakuma_request_store import RakumaRequestStore
 from src.order.update_goods_no_callback import send_update_goods_no_callback
 from src.payment.confirm_page_verifier import (
@@ -74,6 +74,11 @@ DELETED_CANCEL_REASON = "商品页已删除或不存在"
 DELETED_USER_LOG = (
     "该商品页面已不存在，卖家可能已下架或删除商品。"
 )
+DELETED_TICKET_TITLE = "您的rakuma订单商品已下架，无法购买"
+TIMEOUT_TICKET_TITLE = "您的rakuma订单购买申请超时，无法购买"
+TIMEOUT_USER_TEXT = "该订单的购买申请已超过48小时，卖家未同意申请。"
+TICKET_REFUND_OK = "已为您删单退款。"
+TICKET_REFUND_FAIL = "自动删单退款尚未成功，客服将尽快处理。"
 RESTRICT_TEXTS = (
     "アカウントが制限されています",
     "購入ができるユーザーが制限されています",
@@ -148,7 +153,6 @@ class RakumaOrderProcessor(LoggerMixin):
     def __init__(self, config: Dict[str, Any], browser_manager: BrowserManager):
         self.config = config
         self.browser_manager = browser_manager
-        self.ticket_creator = TicketCreator(config)
         self.feishu_notifier = FeishuNotifier(config)
         self.request_store = RakumaRequestStore(config)
         self._numeric_item_id = ""
@@ -206,26 +210,70 @@ class RakumaOrderProcessor(LoggerMixin):
             d["request_waiting"] = True
         return d
 
-    def _fail(self, order: Dict[str, Any], messages: List[str], reason: str) -> None:
+    def _send_work_order(self, order: Dict[str, Any], title: str, content: str, scene: str) -> str:
+        """给用户建工单，返回写进飞书的结果说明。"""
+        if self._is_dry_run():
+            self.logger.info("rakuma：试运行，跳过工单 order=%s", order.get("order_id"))
+            return "试运行未建工单"
+        use_curl = bool((self.config.get("order_api") or {}).get("use_curl_for_order_api", True))
+        try:
+            ok, msg = send_create_work_order(
+                order,
+                work_order_title(order, title),
+                content,
+                self.config,
+                scene=scene,
+                use_curl=use_curl,
+            )
+        except Exception as e:
+            ok, msg = False, "调用异常: %s" % e
+        if ok:
+            return "此前已创建工单" if msg == "already_sent" else "已创建工单"
+        self.logger.error("rakuma：创建工单失败 order=%s err=%s", order.get("order_id"), msg)
+        return "工单发送失败: %s" % (msg or "-")
+
+    def _cancel_work_order(
+        self,
+        order: Dict[str, Any],
+        title: str,
+        text: str,
+        product_url: str,
+        scene: str,
+        cancel_ok: bool,
+        cancel_err: str,
+    ) -> str:
+        if not cancel_ok and self._cancel_blocked_need_human(cancel_err):
+            self.logger.info(
+                "rakuma：订单当前状态不允许自动取消，不给用户建工单 order=%s",
+                order.get("order_id"),
+            )
+            return "订单状态不允许自动取消，未建工单"
+        lines = [text]
+        if product_url:
+            lines.append("商品链接：%s" % product_url)
+        lines.append(TICKET_REFUND_OK if cancel_ok else TICKET_REFUND_FAIL)
+        return self._send_work_order(order, title, "\n".join(lines), scene)
+
+    def _fail(
+        self,
+        order: Dict[str, Any],
+        messages: List[str],
+        reason: str,
+        ticket_note: str = "",
+    ) -> None:
         order_id = order.get("order_id", "未知")
         user_id = order.get("user_id")
         self.logger.warning("rakuma：订单 %s %s", order_id, reason)
         for msg in messages:
             self.logger.warning("  - %s", msg)
-        from src.utils.dev_test import skip_feishu, skip_side_effects
+        from src.utils.dev_test import skip_feishu
 
-        if skip_side_effects(self.config):
-            self.logger.info("rakuma：测试模式，跳过工单")
-        else:
-            try:
-                self.ticket_creator.create_ticket(order_id, messages, user_id=user_id)
-            except Exception as e:
-                self.logger.error("创建工单失败: %s", e)
         if skip_feishu(self.config):
             self.logger.info("rakuma：测试模式，跳过飞书")
             return
         try:
-            extra = (reason + "，已创建工单。") if reason else "已创建工单。"
+            note = ticket_note or "未建工单，请人工处理"
+            extra = "%s，%s。" % (reason, note) if reason else "%s。" % note
             self.feishu_notifier.notify_order_issue(
                 order_id, messages, user_id=user_id, extra=extra
             )
@@ -956,10 +1004,18 @@ class RakumaOrderProcessor(LoggerMixin):
                 log_err or "-",
             )
 
-        if ok and oid:
-            self.request_store.consume(oid, "sold", "商品页已删除，已取消")
-        self._fail(order, [msg, cancel_note, user_log], "商品已删除")
+        if oid and (ok or self._cancel_blocked_need_human(err)):
+            note = "商品页已删除，已取消" if ok else "商品页已删除，取消被拒绝，转人工"
+            self.request_store.consume(oid, "sold", note)
+        ticket_note = self._cancel_work_order(
+            order, DELETED_TICKET_TITLE, DELETED_USER_LOG, product_url, "deleted", ok, err
+        )
+        self._fail(order, [msg, cancel_note, user_log], "商品已删除", ticket_note)
         return False, self._summary(order, failure_reason=msg)
+
+    def _cancel_blocked_need_human(self, err: str) -> bool:
+        text = str(err or "")
+        return ("不允许自动取消" in text) or ("订单当前状态" in text and "人工" in text)
 
     def _product_mismatch(self, driver, product: Dict[str, Any], item_id: str) -> str:
         """当前页必须是这单商品。链接或标题对不上时返回原因，对上返回空串。"""
@@ -1384,12 +1440,24 @@ class RakumaOrderProcessor(LoggerMixin):
             reason="購入申請超过48小时未通过",
             use_curl=use_curl,
         )
+        product_url = str((record or {}).get("product_url") or "").strip()
         if not ok:
             fail = "購入申請超过48小时，cancelOrderSimple 失败: %s" % (err or "-")
-            self._fail(order, [msg, fail], "申請超时")
+            if self._cancel_blocked_need_human(err) and oid:
+                self.request_store.consume(
+                    oid, "lost", "購入申請超时，取消被拒绝，转人工"
+                )
+                fail = fail + "。已移出回看队列，不再每分钟重试"
+            ticket_note = self._cancel_work_order(
+                order, TIMEOUT_TICKET_TITLE, TIMEOUT_USER_TEXT, product_url, "timeout", False, err
+            )
+            self._fail(order, [msg, fail], "申請超时", ticket_note)
             return self._summary(order, failure_reason=fail)
         self.request_store.consume(oid, "lost", "購入申請超过48小时未通过，已取消")
-        self._fail(order, [msg, "已调用 cancelOrderSimple 取消订单"], "申請超时")
+        ticket_note = self._cancel_work_order(
+            order, TIMEOUT_TICKET_TITLE, TIMEOUT_USER_TEXT, product_url, "timeout", True, ""
+        )
+        self._fail(order, [msg, "已调用 cancelOrderSimple 取消订单"], "申請超时", ticket_note)
         return self._summary(order, failure_reason=msg)
 
     def _success_url_order_id(self, driver) -> str:
