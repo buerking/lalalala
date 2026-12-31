@@ -65,7 +65,7 @@ def parse_yen(text: str) -> Optional[int]:
     if not text:
         return None
     hits = [_to_int(x) for x in _YEN_RE.findall(text)]
-    hits = [x for x in hits if x]
+    hits = [x for x in hits if x is not None]
     if hits:
         return hits[0]
     return _to_int(text)
@@ -107,11 +107,35 @@ def scrape_text(driver, spec: Any, *, root=None, timeout: float = 3.0, logger=No
     return text
 
 
+def _spec_has_locator(spec: Any) -> bool:
+    cfg = _as_spec(spec)
+    loc = cfg.get("locators") or spec
+    if isinstance(loc, dict):
+        if loc.get("by") or loc.get("value"):
+            return True
+        for key in ("primary", "fallback"):
+            items = loc.get(key) or []
+            if isinstance(items, dict):
+                items = [items]
+            for it in items:
+                if isinstance(it, dict) and (it.get("value") or it.get("by")):
+                    return True
+                if isinstance(it, str) and it.strip():
+                    return True
+        return False
+    if isinstance(loc, list):
+        return any(bool(x) for x in loc)
+    return bool(str(loc or "").strip())
+
+
 def scrape_yen(driver, spec: Any, *, root=None, timeout: float = 3.0, logger=None) -> Optional[int]:
     text = scrape_text(driver, spec, root=root, timeout=timeout, logger=logger)
     v = parse_yen(text)
-    if v:
+    if v is not None:
         return v
+    # 已配选择器时，找不到就返回空，避免整页兜底误抓到推荐商品或「1円」文案。
+    if _spec_has_locator(spec):
+        return None
     if spec:
         try:
             blob = (root.text if root is not None else (driver.page_source or "")) or ""

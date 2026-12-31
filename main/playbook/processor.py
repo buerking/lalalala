@@ -15,6 +15,7 @@ import logging
 import os
 import random
 import re
+import tempfile
 import time
 from typing import Any, Dict, List, Optional, Tuple
 from urllib.parse import urlparse
@@ -775,7 +776,7 @@ class PlaybookOrderProcessor(LoggerMixin):
 
         if click_last_next:
             if not has_configured_arrived(after_last_arrived):
-                return "未配置「%s成功页」到达校验（请填 confirm_pay.success_arrived 的 URL / 标题 / 文案）" % stage_name, bag
+                return "未配置「%s成功页」到达校验，已停在点完确定后的当前页" % stage_name, bag
             ok_arr, arr_msg = wait_arrived(
                 driver,
                 after_last_arrived,
@@ -814,8 +815,57 @@ class PlaybookOrderProcessor(LoggerMixin):
         except Exception as e:
             return False, str(e)
 
-    def _fail(self, order: Dict[str, Any], messages: List[str], reason: str) -> None:
-        self._handle_order_issue(order, messages, reason=reason)
+    def _fail(self, order: Dict[str, Any], messages: List[str], reason: str, *, attach_page: bool = True) -> None:
+        msgs = list(messages or [])
+        if attach_page:
+            msgs.extend(self._page_evidence(order, reason or "异常页"))
+        self._handle_order_issue(order, msgs, reason=reason)
+
+    def _page_evidence(self, order: Dict[str, Any], reason: str) -> List[str]:
+        """未到预期页时上传截图和 HTML，飞书只放链接，避免正文超长。"""
+        out: List[str] = []
+        try:
+            driver = self.browser_manager.get_driver()
+        except Exception:
+            driver = None
+        if driver is None:
+            return out
+        try:
+            out.append("当前URL: %s" % ((driver.current_url or "").strip() or "-"))
+        except Exception:
+            pass
+        shot = self._take_shot_upload(driver, order, reason, notify=False)
+        if shot:
+            out.append("页面截图: %s" % shot)
+        else:
+            out.append("页面截图: 上传失败")
+        html_url = self._upload_page_html(driver, order)
+        if html_url:
+            out.append("页面HTML: %s" % html_url)
+        else:
+            out.append("页面HTML: 上传失败")
+        return out
+
+    def _upload_page_html(self, driver, order: Dict[str, Any]) -> Optional[str]:
+        if self._is_dry_run():
+            return "https://example.local/playbook/dryrun.html"
+        path = None
+        try:
+            html = driver.page_source or ""
+            fd, path = tempfile.mkstemp(suffix=".html")
+            os.close(fd)
+            with open(path, "w", encoding="utf-8", errors="replace") as f:
+                f.write(html)
+            return upload_screenshot_get_url(path, self.config)
+        except Exception as e:
+            self.logger.warning("playbook：上传页面 HTML 失败 order=%s err=%s", order.get("order_id", "未知"), e)
+            return None
+        finally:
+            if path:
+                try:
+                    os.remove(path)
+                except Exception:
+                    pass
 
     def _take_shot_upload(self, driver, order: Dict[str, Any], reason: str, *, notify: bool = True) -> Optional[str]:
         if self._is_dry_run():
@@ -826,12 +876,12 @@ class PlaybookOrderProcessor(LoggerMixin):
             url = upload_screenshot_get_url(path, self.config)
             if not url:
                 if notify:
-                    self._fail(order, ["%s：截图上传失败" % reason], "截图")
+                    self._fail(order, ["%s：截图上传失败" % reason], "截图", attach_page=False)
                 return None
             return url
         except Exception as e:
             if notify:
-                self._fail(order, ["%s：截图异常 %s" % (reason, e)], "截图")
+                self._fail(order, ["%s：截图异常 %s" % (reason, e)], "截图", attach_page=False)
             return None
         finally:
             if path:

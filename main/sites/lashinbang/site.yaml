@@ -115,10 +115,20 @@ check_cart:
       value: レジに進む
       exact: true
   collect:
+    goods_fee:
+      primary:
+      - by: css
+        value: '#summary_box__subtotal dd'
+      regex: '([0-9,]+)'
+    operate_fee:
+      primary:
+      - by: css
+        value: '#summary_box__shipping_price dd'
+      regex: '([0-9,]+)'
     total:
       primary:
       - by: css
-        value: '#cart .total_price .text-primary'
+        value: '#summary_box__total_amount'
       regex: '([0-9,]+)'
   scrape:
     row:
@@ -151,9 +161,54 @@ check_cart:
       wait_seconds: 20
       url_contains:
       - /cart
+    next_button:
+      primary:
+      - by: css
+        value: '#cart a[href*="/cart/buystep/"]'
+      fallback:
+      - by: text
+        value: レジに進む
+        exact: true
+    wait_after_click_seconds: 2
+  - id: confirm
+    title: 订单确认
+    arrived:
+      wait_seconds: 20
+      url_contains:
+      - /shopping
+      texts:
+      - ご注文内容のご確認
 
 confirm_pay:
-  pages: []
+  wait_after_click_seconds: 2
+  pages:
+  - id: confirm
+    title: 订单确认
+    arrived:
+      wait_seconds: 20
+      url_contains:
+      - /shopping
+      texts:
+      - ご注文内容のご確認
+    next_button:
+      primary:
+      - by: css
+        value: '#order-button'
+    wait_after_click_seconds: 3
+  - id: gmo_payment
+    title: 信用卡支付
+    arrived:
+      wait_seconds: 25
+      url_contains:
+      - /shopping/gmo_payment
+      texts:
+      - 登録済みカードを選択
+    next_button:
+      primary:
+      - by: css
+        value: '#btnNext2'
+    wait_after_click_seconds: 8
+    is_purchase: true
 
 complete:
   allow_item_id_fallback: false

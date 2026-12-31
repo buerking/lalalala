@@ -99,7 +99,7 @@ def harvest(driver, specs: Dict[str, Any], bag: Dict[str, Any], *, logger=None, 
             continue
         if key in ("price", "total", "goods_fee", "operate_fee"):
             yen = scrape_yen(driver, spec, timeout=2.5, logger=logger)
-            if yen:
+            if yen is not None:
                 bag[key] = yen
                 updated.append(key)
                 if logger:
