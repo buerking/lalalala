@@ -34,7 +34,15 @@ from src.payment.confirm_page_verifier import (
 from src.utils.logger import LoggerMixin
 
 from playbook.extract import parse_int, scrape_int, scrape_text, scrape_yen
-from playbook.locator import click_first, ensure_checked, fill_first, find_all, find_first, page_has_any_text
+from playbook.locator import (
+    accept_browser_alert,
+    click_first,
+    ensure_checked,
+    fill_first,
+    find_all,
+    find_first,
+    page_has_any_text,
+)
 from playbook.verify import has_configured_arrived, wait_arrived
 from playbook.walk import (
     collect_specs_of,
@@ -1141,21 +1149,45 @@ class PlaybookOrderProcessor(LoggerMixin):
             time.sleep(float(cart.get("wait_after_load_seconds") or 2))
         driver = self.browser_manager.get_driver()
         empty_texts = [str(x) for x in (cart.get("empty_texts") or []) if x]
+        accept_confirm = cart.get("accept_browser_confirm") is True
+        if accept_confirm:
+            accept_browser_alert(driver, self.logger)
         if page_has_any_text(driver, empty_texts):
             return
-        if cart.get("clear_all") and click_first(driver, cart.get("clear_all"), timeout=6, logger=self.logger):
+        if cart.get("clear_all") and click_first(
+            driver,
+            cart.get("clear_all"),
+            timeout=6,
+            logger=self.logger,
+            accept_browser_confirm=accept_confirm,
+        ):
+            if accept_confirm:
+                accept_browser_alert(driver, self.logger)
             time.sleep(float(cart.get("wait_after_clear_seconds") or 1.5))
             return
         remove = cart.get("clear_item")
         if not remove:
             raise RuntimeError("已开启清车但未配置 clear_all / clear_item")
         for _ in range(int(cart.get("max_item_removes") or 30)):
+            if accept_confirm:
+                accept_browser_alert(driver, self.logger)
             if page_has_any_text(driver, empty_texts):
                 return
-            if not click_first(driver, remove, timeout=2, logger=self.logger):
+            clicked = click_first(
+                driver,
+                remove,
+                timeout=2,
+                logger=self.logger,
+                accept_browser_confirm=accept_confirm,
+            )
+            if accept_confirm:
+                accept_browser_alert(driver, self.logger)
+            if not clicked:
                 break
             time.sleep(float(cart.get("wait_after_clear_seconds") or 1.0))
             driver = self.browser_manager.get_driver()
+        if accept_confirm:
+            accept_browser_alert(driver, self.logger)
         if url:
             self.browser_manager.navigate(url)
             time.sleep(float(cart.get("wait_after_load_seconds") or 2))

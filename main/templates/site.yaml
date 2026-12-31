@@ -38,6 +38,7 @@ cart:
   empty_texts: [カートに商品がありません]
   clear_all: {primary: [], fallback: []}
   clear_item: {primary: [], fallback: []}
+  accept_browser_confirm: false
   checkout_button:
     primary: [{by: text, value: "購入手続きへ"}]
 

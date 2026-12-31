@@ -327,6 +327,7 @@ const SIMPLE_FIELDS = {
   f_single_from: {path:"check_cart.single_from", kind:"str", label:"单品数据来源"},
   f_multi_from: {path:"check_cart.multi_from", kind:"str", label:"多品数据来源"},
   f_cart_url: {path:"check_cart.cart_url", kind:"str", label:"购物车 URL"},
+  f_cart_accept_confirm: {path:"cart.accept_browser_confirm", kind:"bool", label:"清车时点浏览器确认框 OK"},
   f_checkout_url: {path:"check_cart.checkout_url", kind:"str", label:"结算页 URL"},
   f_chk_required: {path:"check_cart.required", kind:"lines", label:"必填字段"},
   f_pay_after: {path:"confirm_pay.wait_after_click_seconds", kind:"num", label:"确认支付点击后等待秒"},
@@ -592,6 +593,7 @@ function renderEditor(d) {
       ${field("单品数据来源 next_page / cart / checkout", "f_single_from", chk.single_from || "next_page")}
       ${field("多品数据来源 cart / checkout", "f_multi_from", chk.multi_from || "cart")}
       ${field("购物车 URL（多品 from=cart 时）", "f_cart_url", chk.cart_url || "")}
+      ${field("清车删除时自动点浏览器确认框 OK true/false", "f_cart_accept_confirm", (d.cart||{}).accept_browser_confirm ? "true" : "false")}
       ${field("结算页 URL（多品 from=checkout 时）", "f_checkout_url", chk.checkout_url || "")}
       ${locBox("check_cart.go_checkout_button", chk.go_checkout_button, "从购物车点「去结算」")}
       ${area("必填字段（每行一个，price 与 total 互通）", "f_chk_required", (chk.required||["price"]).join("\n"))}
@@ -736,6 +738,9 @@ function collect() {
       quantity: readLocBox("check_cart.scrape.quantity", {}),
     },
     pages: collectPages("chk"),
+  });
+  d.cart = Object.assign({}, d.cart||{}, {
+    accept_browser_confirm: boolish($("#f_cart_accept_confirm").value),
   });
   delete d.check_cart.arrived;
   delete d.check_cart.button;

@@ -37,6 +37,7 @@ cart:
   wait_after_clear_seconds: 1.5
   max_item_removes: 40
   clear_on_skip: true
+  accept_browser_confirm: true
   empty_texts:
   - 現在カート内に商品はございません。
   clear_item:

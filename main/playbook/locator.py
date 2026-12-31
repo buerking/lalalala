@@ -288,14 +288,70 @@ def read_element(el: WebElement, *, source: str = "text", attr: str = "") -> str
         return ""
 
 
-def click_first(driver, group: Any, *, timeout: float = 6.0, logger=None, root=None, what: str = "") -> bool:
+def accept_browser_alert(driver, logger=None) -> bool:
+    """点掉浏览器自己的确认框（window.confirm 的 OK）。页面里没有这个按钮。"""
+    try:
+        alert = driver.switch_to.alert
+    except Exception:
+        return False
+    text = ""
+    try:
+        text = " ".join((alert.text or "").split())[:80]
+    except Exception:
+        text = ""
+    try:
+        alert.accept()
+    except Exception as e:
+        _log(logger, "warning", "playbook：浏览器确认框点 OK 失败: %s", e)
+        return False
+    _log(logger, "info", "playbook：浏览器确认框已点 OK text=%s", text or "-")
+    return True
+
+
+def click_first(
+    driver,
+    group: Any,
+    *,
+    timeout: float = 6.0,
+    logger=None,
+    root=None,
+    what: str = "",
+    accept_browser_confirm: bool = False,
+) -> bool:
     label = what or "元素"
     el = find_first(
         driver, group, timeout=timeout, logger=logger, clickable=True, root=root, what=label
     )
     if el is None:
+        if accept_browser_confirm and accept_browser_alert(driver, logger):
+            return False
         _log(logger, "error", "playbook：点击%s 失败，按钮未找到 %s", label, _page_brief(driver))
         return False
+    if accept_browser_confirm:
+        accept_browser_alert(driver, logger)
+        try:
+            driver.execute_script(
+                "window.confirm=function(){return true;};"
+                "var el=arguments[0];"
+                "setTimeout(function(){ el.click(); }, 0);",
+                el,
+            )
+            time.sleep(0.5)
+            accept_browser_alert(driver, logger)
+            _log(
+                logger,
+                "info",
+                "playbook：已点击%s 方式=浏览器确认框OK %s",
+                label,
+                _page_brief(driver),
+            )
+            return True
+        except Exception as e:
+            if accept_browser_alert(driver, logger):
+                _log(logger, "warning", "playbook：点击%s 时确认框已点 OK: %s", label, e)
+                return True
+            _log(logger, "error", "playbook：点击%s 并确认失败: %s", label, e)
+            return False
     try:
         driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
     except Exception:
