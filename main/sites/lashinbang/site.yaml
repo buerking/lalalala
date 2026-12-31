@@ -209,12 +209,24 @@ confirm_pay:
         value: '#btnNext2'
     wait_after_click_seconds: 8
     is_purchase: true
+  success_arrived:
+    wait_seconds: 90
 
 complete:
   allow_item_id_fallback: false
 
 threeds:
-  detect_texts: []
+  poll_seconds: 10
+  detect_urls:
+  - 3ds
+  - 3dsmethod
+  - acs-jcn.dnp-cdms.jp
+  - idpassword_receive
+  detect_texts:
+  - ワンタイムパスワード
+  - 本人認証
+  - 3Dセキュア
+  - 3-D Secure
 
 dry_run:
   order:

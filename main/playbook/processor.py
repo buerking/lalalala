@@ -451,7 +451,7 @@ class PlaybookOrderProcessor(LoggerMixin):
             confirm_cfg,
             item_id=first_item_id,
             collect_specs=pay_collect,
-            skip_texts=list(self._stage("threeds").get("detect_texts") or []),
+            skip_texts=[],
             stage_name="确认支付",
             click_last_next=not dry,
             after_last_arrived=after_ok,
@@ -775,18 +775,15 @@ class PlaybookOrderProcessor(LoggerMixin):
             self._dismiss_modals(driver, page if page.get("modal_ok") else stage)
 
         if click_last_next:
-            if not has_configured_arrived(after_last_arrived):
-                return "未配置「%s成功页」到达校验，已停在点完确定后的当前页" % stage_name, bag
-            ok_arr, arr_msg = wait_arrived(
+            wait_err = self._wait_after_purchase(
                 driver,
+                order,
                 after_last_arrived,
-                timeout=float((after_last_arrived or {}).get("wait_seconds") or 90),
                 item_id=item_id,
-                logger=self.logger,
-                step_name=stage_name + "成功页",
+                stage_name=stage_name,
             )
-            if not ok_arr:
-                return arr_msg, bag
+            if wait_err:
+                return wait_err, bag
             updated = harvest(
                 driver,
                 collect_specs or {},
@@ -800,6 +797,176 @@ class PlaybookOrderProcessor(LoggerMixin):
             if shot_err:
                 return shot_err, bag
         return "", bag
+
+    def _threeds_cfg(self) -> Dict[str, Any]:
+        return self._stage("threeds")
+
+    def _threeds_poll_seconds(self) -> float:
+        try:
+            sec = float(self._threeds_cfg().get("poll_seconds") or 10)
+        except (TypeError, ValueError):
+            sec = 10.0
+        return max(3.0, sec)
+
+    def _threeds_url_hints(self) -> List[str]:
+        raw = self._threeds_cfg().get("detect_urls")
+        hints = [str(x).strip().lower() for x in (raw or []) if str(x).strip()]
+        if hints:
+            return hints
+        return ["3ds", "3dsmethod", "acs-jcn.dnp-cdms.jp", "idpassword_receive"]
+
+    def _threeds_texts(self) -> List[str]:
+        raw = self._threeds_cfg().get("detect_texts") or []
+        return [str(x).strip() for x in raw if str(x).strip()]
+
+    def _current_url(self, driver) -> str:
+        try:
+            return (driver.current_url or "").strip()
+        except Exception:
+            return ""
+
+    def _is_threeds_page(self, driver) -> bool:
+        url = self._current_url(driver).lower()
+        if any(x in url for x in self._threeds_url_hints()):
+            return True
+        texts = self._threeds_texts()
+        return bool(texts) and page_has_any_text(driver, texts)
+
+    def _success_arrived_now(self, driver, arrived: Any, item_id: str) -> bool:
+        if not has_configured_arrived(arrived):
+            return False
+        ok, _msg = wait_arrived(
+            driver,
+            arrived,
+            timeout=1.0,
+            item_id=item_id,
+            logger=None,
+            step_name="",
+        )
+        return bool(ok)
+
+    def _focus_pay_window(self, driver, arrived: Any, item_id: str) -> None:
+        try:
+            handles = list(driver.window_handles or [])
+            current = driver.current_window_handle
+        except Exception:
+            return
+        success_handle = ""
+        threeds_handle = ""
+        for handle in handles:
+            try:
+                driver.switch_to.window(handle)
+            except Exception:
+                continue
+            if self._success_arrived_now(driver, arrived, item_id):
+                success_handle = handle
+                break
+            if self._is_threeds_page(driver):
+                threeds_handle = handle
+        target = success_handle or threeds_handle or current
+        try:
+            driver.switch_to.window(target)
+        except Exception:
+            pass
+
+    def _notify_threeds(self, order: Optional[Dict[str, Any]]) -> None:
+        from src.utils.dev_test import skip_feishu
+
+        if not order:
+            return
+        if skip_feishu(self.config):
+            self.logger.info("playbook：测试模式，跳过 3DS 飞书提醒")
+            return
+        try:
+            self.feishu_notifier.notify_order_issue(
+                order.get("order_id", "未知"),
+                [
+                    "浏览器已进入银行卡 3DS。",
+                    "如页面要求验证码，请把飞书群里这一单的验证码填进当前页面。",
+                    "程序已停止其它操作，每 %s 秒检查一次，直到出现成功页。这一步先不建工单。"
+                    % int(self._threeds_poll_seconds()),
+                ],
+                user_id=order.get("user_id"),
+                extra="3DS 等待中，不跳过本单",
+            )
+        except Exception as e:
+            self.logger.warning("playbook：3DS 飞书提醒失败: %s", e)
+
+    def _wait_after_purchase(
+        self,
+        driver,
+        order: Optional[Dict[str, Any]],
+        arrived: Any,
+        *,
+        item_id: str,
+        stage_name: str,
+    ) -> str:
+        """点完支付后继续等成功页。进入 3DS 后不跳过，每 10 秒检查一次。"""
+        timeout = 90.0
+        if isinstance(arrived, dict) and arrived.get("wait_seconds") not in (None, ""):
+            try:
+                timeout = float(arrived.get("wait_seconds") or 90)
+            except (TypeError, ValueError):
+                timeout = 90.0
+        timeout = max(15.0, timeout)
+        poll = self._threeds_poll_seconds()
+        end = time.time() + timeout
+        waiting_3ds = False
+        notified = False
+        configured = has_configured_arrived(arrived)
+        self.logger.info(
+            "playbook：点完支付后继续等待成功页 timeout=%.0fs 3ds_poll=%.0fs configured=%s %s",
+            timeout,
+            poll,
+            configured,
+            self._page_state(driver),
+        )
+        while True:
+            self._focus_pay_window(driver, arrived, item_id)
+            if configured and self._success_arrived_now(driver, arrived, item_id):
+                self.logger.info("playbook：已到达成功页 %s", self._page_state(driver))
+                return ""
+            if self._is_threeds_page(driver):
+                if not waiting_3ds:
+                    waiting_3ds = True
+                    self.logger.warning(
+                        "playbook：进入 3DS，停止其它操作并待机，每 %.0f 秒检查成功页 %s",
+                        poll,
+                        self._page_state(driver),
+                    )
+                if not notified:
+                    notified = True
+                    self._notify_threeds(order)
+                time.sleep(poll)
+                continue
+            if waiting_3ds:
+                self.logger.info(
+                    "playbook：3DS 待机中，尚未看到成功页，%.0f 秒后再检查 %s",
+                    poll,
+                    self._page_state(driver),
+                )
+                time.sleep(poll)
+                self._focus_pay_window(driver, arrived, item_id)
+                if self._is_threeds_page(driver):
+                    continue
+                if configured and self._success_arrived_now(driver, arrived, item_id):
+                    self.logger.info("playbook：已到达成功页 %s", self._page_state(driver))
+                    return ""
+                if not configured:
+                    return "未配置「%s成功页」到达校验，3DS 结束后仍无法确认成功 %s" % (
+                        stage_name,
+                        self._page_state(driver),
+                    )
+                continue
+            if time.time() >= end:
+                if not configured:
+                    return "未配置「%s成功页」到达校验，已继续等待 %.0f 秒 %s" % (
+                        stage_name,
+                        timeout,
+                        self._page_state(driver),
+                    )
+                return "「%s成功页」到达校验失败 %s" % (stage_name, self._page_state(driver))
+            time.sleep(1.0)
 
     def _added_cart(self, order: Dict[str, Any], row: Dict[str, Any], store_name: str, use_curl: bool) -> Tuple[bool, str]:
         product = dict(row.get("product") or {})
