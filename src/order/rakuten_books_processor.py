@@ -1849,6 +1849,21 @@ class RakutenBooksOrderProcessor(LoggerMixin):
             "http://www.books.rakuten.co.jp",
         )
 
+    def _books_on_login_page(self, driver) -> bool:
+        if not self.session_guard:
+            return False
+        try:
+            return bool(self.session_guard.is_login_page(driver))
+        except Exception:
+            return False
+
+    def _books_back_on_cart_or_home(self, driver) -> bool:
+        return (
+            self._is_books_cart_page(driver)
+            or self._is_books_site_home(driver)
+            or self._is_ichiba_step_cart(driver)
+        )
+
     def _click_books_return_to_cart(self, driver) -> None:
         btn = self._find_books_control_by_texts(driver, ("買い物かごに戻る",))
         if btn is not None:
@@ -1907,10 +1922,37 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         time.sleep(float(self.rb_cfg.get("wait_after_checkout_seconds", 4)))
         # 不把 resume 钉死购物车：登录 SSO 常直接落到确认页，再 get Cart 会白走一圈
         logged_in = self._ensure_session_after_action(wait_seconds=8.0)
-        if logged_in is False:
-            raise RuntimeError(
-                "乐天登录密码框未出现（session/upgrade 壳层未注入表单），已停止重复点击ご購入手続き"
+        try:
+            driver = self.browser_manager.get_driver()
+        except Exception:
+            pass
+        if self._is_books_confirm_page(driver):
+            return
+        # 密码框没出来不等于登录失败：可能已经跳回购物车/确认页，或登录页又出现了
+        if self._books_on_login_page(driver):
+            self.logger.warning(
+                "乐天书店：点ご購入手続き后仍在登录页，继续判断登录 URL=%s",
+                getattr(driver, "current_url", "") or "",
             )
+            logged_in = self._ensure_session_after_action(wait_seconds=8.0)
+            try:
+                driver = self.browser_manager.get_driver()
+            except Exception:
+                pass
+            if self._is_books_confirm_page(driver):
+                return
+            if self._books_on_login_page(driver):
+                raise RuntimeError(
+                    "乐天登录未完成，仍停在登录页 URL=%s"
+                    % (getattr(driver, "current_url", "") or "")
+                )
+        if self._books_back_on_cart_or_home(driver):
+            self.logger.warning(
+                "乐天书店：结算后回到购物车或首页，交给后续重新点ご購入手続き logged_in=%s URL=%s",
+                logged_in,
+                getattr(driver, "current_url", "") or "",
+            )
+            return
 
     def _recover_from_cookie_error_via_cart(self, driver) -> bool:
         """
@@ -1947,8 +1989,23 @@ class RakutenBooksOrderProcessor(LoggerMixin):
         self._checkout_reenter_after_login = 0
         max_rounds = int(self.rb_cfg.get("checkout_intermediate_max_rounds", 3) or 3)
         round_idx = 0
+        login_retries = 0
         while round_idx < max(1, max_rounds):
             if self._recover_from_cookie_error_via_cart(driver):
+                continue
+            if self._books_on_login_page(driver):
+                if login_retries >= 2:
+                    raise RuntimeError(
+                        "乐天书店：结算中反复出现登录页，URL=%s"
+                        % (getattr(driver, "current_url", "") or "")
+                    )
+                login_retries += 1
+                self.logger.warning(
+                    "乐天书店：结算中再次出现登录页，继续判断登录（%s/2） URL=%s",
+                    login_retries,
+                    getattr(driver, "current_url", "") or "",
+                )
+                self._ensure_session_after_action(wait_seconds=8.0)
                 continue
             if self._is_books_confirm_page(driver):
                 if round_idx == 0:
