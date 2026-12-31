@@ -323,6 +323,7 @@ const SIMPLE_FIELDS = {
   f_sold_texts: {path:"inspect.sold_texts", kind:"lines", label:"售罄文案"},
   f_add_btn_wait: {path:"add_cart.button_wait_seconds", kind:"num", label:"找不到按钮等待秒"},
   f_add_after: {path:"add_cart.wait_after_click_seconds", kind:"num", label:"加购点击后等待秒"},
+  f_add_repeat_qty: {path:"add_cart.repeat_open_by_quantity", kind:"bool", label:"按数量重复打开详情页加购"},
   f_single_from: {path:"check_cart.single_from", kind:"str", label:"单品数据来源"},
   f_multi_from: {path:"check_cart.multi_from", kind:"str", label:"多品数据来源"},
   f_cart_url: {path:"check_cart.cart_url", kind:"str", label:"购物车 URL"},
@@ -580,6 +581,7 @@ function renderEditor(d) {
       ${locBox("add_cart.button", addc.button, "加购 / 去购买按钮")}
       ${field("找不到按钮等待秒", "f_add_btn_wait", addc.button_wait_seconds || 20)}
       ${field("点击后等待秒", "f_add_after", addc.wait_after_click_seconds || 2)}
+      ${field("按数量重复打开详情页加购 true/false", "f_add_repeat_qty", addc.repeat_open_by_quantity ? "true" : "false")}
       ${locBox("add_cart.modal_ok", addc.modal_ok, "弹窗 OK（没有就留空）")}
       ${arrivedBox("add", addc.arrived, "点完必须进入的页面。单品通常是结算页 URL（如 /purchase）。多品通常是购物车 URL 或「已加入购物车」文案。")}
     </div>
@@ -712,6 +714,7 @@ function collect() {
     button: readLocBox("add_cart.button", {}),
     button_wait_seconds: Number($("#f_add_btn_wait").value||20),
     wait_after_click_seconds: Number($("#f_add_after").value||2),
+    repeat_open_by_quantity: boolish($("#f_add_repeat_qty").value),
     modal_ok: readLocBox("add_cart.modal_ok", {}),
     arrived: collectArrived("add"),
   });

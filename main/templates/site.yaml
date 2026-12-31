@@ -79,6 +79,7 @@ add_cart:
     fallback: [{by: text, value: "購入する"}]
   button_wait_seconds: 20
   wait_after_click_seconds: 2
+  repeat_open_by_quantity: false  # true=商品页不能改数量时，按订单数量重复打开详情页加购
   modal_ok: {primary: [], fallback: []}
   arrived:
     wait_seconds: 20

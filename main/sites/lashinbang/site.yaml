@@ -1,0 +1,170 @@
+id: lashinbang
+adapter: playbook
+enabled: true
+display_name: 罗针盘
+manual_login_url: https://shop.lashinbang.com/
+flow: cart
+
+identity:
+  pc_mark: lashinbang
+  group_ids:
+  - 629
+  store_name: 罗针盘
+  credit_card: GMO2167
+  goods_no_source: order_goods_no
+  match_goods_no_to_item_id: true
+  purchase_no_source: page
+  purchase_url_template: '{url}'
+  item_id_regex: /products/detail/(\d+)
+
+login:
+  enabled: true
+  require_logged_in: true
+  url: https://shop.lashinbang.com/
+  wait_after_open_seconds: 2
+  logged_in_indicator:
+    primary:
+    - by: css
+      value: a[href="https://shop.lashinbang.com/logout"]
+    fallback:
+    - by: css
+      value: a[href="https://shop.lashinbang.com/mypage"]
+
+cart:
+  enabled: true
+  url: https://shop.lashinbang.com/cart
+  wait_after_load_seconds: 2
+  wait_after_clear_seconds: 1.5
+  max_item_removes: 40
+  clear_on_skip: true
+  empty_texts:
+  - 現在カート内に商品はございません。
+  clear_item:
+    primary:
+    - by: css
+      value: a.cart-item-remove
+  checkout_button:
+    primary:
+    - by: css
+      value: '#cart a[href*="/cart/buystep/"]'
+    fallback:
+    - by: text
+      value: レジに進む
+      exact: true
+  multi_shop:
+    enabled: true
+    max_shops: 1
+    shop_cart:
+      primary:
+      - by: css
+        value: '#cart a[href*="/cart/buystep/"]'
+
+item_api:
+  enabled: false
+
+inspect:
+  wait_after_load_seconds: 2
+  require_price: true
+  sold_texts: []
+  scrape:
+    name:
+      primary:
+      - by: css
+        value: '#item_data .item_name h1'
+    price:
+      primary:
+      - by: css
+        value: '#item_data .item_price .price.red'
+      regex: '([0-9,]+)\s*円'
+  arrived:
+    wait_seconds: 15
+    url_contains:
+    - /products/detail/{item_id}
+
+add_cart:
+  button:
+    primary:
+    - by: css
+      value: '#item_data a#add-cart'
+    fallback:
+    - by: css
+      value: a#add-cart
+  button_wait_seconds: 20
+  wait_after_click_seconds: 2
+  repeat_open_by_quantity: true
+  arrived:
+    wait_seconds: 20
+    url_contains:
+    - /cart
+
+check_cart:
+  single_from: cart
+  multi_from: cart
+  cart_url: https://shop.lashinbang.com/cart
+  wait_after_load_seconds: 2
+  verify_quantity: true
+  verify_item_ids: true
+  required:
+  - price
+  go_checkout_button:
+    primary:
+    - by: css
+      value: '#cart a[href*="/cart/buystep/"]'
+    fallback:
+    - by: text
+      value: レジに進む
+      exact: true
+  collect:
+    total:
+      primary:
+      - by: css
+        value: '#cart .total_price .text-primary'
+      regex: '([0-9,]+)'
+  scrape:
+    row:
+      primary:
+      - by: css
+        value: '#cart .item_box'
+    name:
+      primary:
+      - by: css
+        value: .item_name a
+    price:
+      primary:
+      - by: css
+        value: .item_price
+      regex: '([0-9,]+)'
+    quantity:
+      primary:
+      - by: css
+        value: .item_quantity
+    item_id:
+      primary:
+      - by: css
+        value: a[href*="/products/detail/"]
+      source: href
+      regex: /products/detail/(\d+)
+  pages:
+  - id: cart
+    title: 购物车核对
+    arrived:
+      wait_seconds: 20
+      url_contains:
+      - /cart
+
+confirm_pay:
+  pages: []
+
+complete:
+  allow_item_id_fallback: false
+
+threeds:
+  detect_texts: []
+
+dry_run:
+  order:
+    url: https://shop.lashinbang.com/products/detail/7805740
+    goods_id: '1'
+    goods_no: '7805740'
+    quantity: 1
+    price: 790

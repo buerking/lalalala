@@ -18,7 +18,13 @@ def _as_spec(spec: Any) -> Dict[str, Any]:
     if isinstance(spec, dict) and (
         "primary" in spec or "fallback" in spec or spec.get("by")
     ):
-        return {"locators": spec, "source": "text", "regex": spec.get("regex") or ""}
+        return {
+            "locators": spec,
+            "source": str(spec.get("source") or "text"),
+            "attr": str(spec.get("attr") or ""),
+            "regex": spec.get("regex") or "",
+            "group": spec.get("regex_group", spec.get("group", 1)),
+        }
     if isinstance(spec, dict):
         loc = spec.get("locators") or spec.get("locator") or spec
         if not isinstance(loc, dict) and not isinstance(loc, list):

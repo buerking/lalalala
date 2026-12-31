@@ -33,7 +33,7 @@ from src.payment.confirm_page_verifier import (
 from src.utils.logger import LoggerMixin
 
 from playbook.extract import parse_int, scrape_int, scrape_text, scrape_yen
-from playbook.locator import click_first, ensure_checked, fill_first, find_first, page_has_any_text
+from playbook.locator import click_first, ensure_checked, fill_first, find_all, find_first, page_has_any_text
 from playbook.verify import has_configured_arrived, wait_arrived
 from playbook.walk import (
     collect_specs_of,
@@ -91,6 +91,17 @@ class PlaybookOrderProcessor(LoggerMixin):
         return bool(stop_before_purchase(self.config))
 
     def process_order(self, order: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
+        self._clear_cart_on_exit = False
+        purchased = False
+        try:
+            ok, summary = self._process_order_body(order)
+            purchased = bool(ok) and not self._is_dry_run()
+            return ok, summary
+        finally:
+            if self._clear_cart_on_exit and not purchased:
+                self._clear_cart_quietly(order)
+
+    def _process_order_body(self, order: Dict[str, Any]) -> Tuple[bool, Dict[str, Any]]:
         order_id = order.get("order_id", "未知")
         if self.config.get("_playbook_error"):
             msg = "站点 YAML 未加载: %s" % self.config.get("_playbook_error")
@@ -120,6 +131,8 @@ class PlaybookOrderProcessor(LoggerMixin):
             return False, self._summary(order, failure_reason="登录失败: %s" % e)
 
         if use_cart:
+            cart_cfg = self._stage("cart")
+            self._clear_cart_on_exit = bool(cart_cfg.get("enabled")) and cart_cfg.get("clear_on_skip", True) is not False
             try:
                 self._maybe_clear_cart()
             except Exception as e:
@@ -151,6 +164,10 @@ class PlaybookOrderProcessor(LoggerMixin):
                 msg = "无法解析 item_id: %s" % product_url
                 self._fail(order, [msg], "价格库存")
                 return False, self._summary(order, failure_reason=msg)
+            mismatch = self._goods_no_mismatch(ident, product, item_id)
+            if mismatch:
+                self._fail(order, [mismatch], "商品核对")
+                return False, self._summary(order, failure_reason=mismatch)
 
             self.logger.info("playbook：步骤 打开商品页 item=%s url=%s", item_id, product_url)
             sold = self._detect_sold_via_api(item_id, product_url)
@@ -180,8 +197,10 @@ class PlaybookOrderProcessor(LoggerMixin):
                     self._fail(order, [spec_msg], "规格")
                     return False, self._summary(order, failure_reason=spec_msg)
 
-            qty = int(product.get("quantity") or 1)
-            if inspect.get("quantity_input") and qty > 1:
+            qty = max(1, int(product.get("quantity") or 1))
+            repeat_open = bool(add_cart.get("repeat_open_by_quantity"))
+            add_times = qty if repeat_open else 1
+            if inspect.get("quantity_input") and qty > 1 and not repeat_open:
                 if not fill_first(driver, inspect.get("quantity_input"), str(qty), timeout=4, logger=self.logger):
                     msg = "无法填写数量 qty=%s item=%s" % (qty, item_id)
                     self._fail(order, [msg], "价格库存")
@@ -189,34 +208,63 @@ class PlaybookOrderProcessor(LoggerMixin):
 
             btn = add_cart.get("button") or inspect.get("buy_button") or inspect.get("add_to_cart_button")
             wait_btn = float(add_cart.get("button_wait_seconds") or 20)
-            self.logger.info("playbook：步骤 查找加购/购买按钮 item=%s wait=%s %s", item_id, wait_btn, self._page_state(driver))
-            if find_first(driver, btn, timeout=wait_btn, logger=self.logger, what="加购/购买按钮") is None:
-                msg = "未找到加购/购买按钮 item=%s" % item_id
-                self.logger.error("playbook：%s %s", msg, self._page_state(driver))
-                self._fail(order, [msg], "加购")
-                return False, self._summary(order, failure_reason=msg)
-            self._pre_click_wait("加入购物车")
-            self.logger.info("playbook：步骤 点击加购/购买 item=%s %s", item_id, self._page_state(driver))
-            if not click_first(driver, btn, timeout=5, logger=self.logger, what="加购/购买按钮"):
-                msg = "点击加购/购买失败 item=%s" % item_id
-                self.logger.error("playbook：%s %s", msg, self._page_state(driver))
-                self._fail(order, [msg, self._page_state(driver)], "加购")
-                return False, self._summary(order, failure_reason=msg)
-            time.sleep(float(add_cart.get("wait_after_click_seconds") or 2))
-            self._dismiss_modals(driver, add_cart)
-            self.logger.info("playbook：加购/购买已点击 %s", self._page_state(driver))
+            for add_i in range(add_times):
+                if add_i > 0:
+                    self.logger.info(
+                        "playbook：数量加购 第%s/%s 次 重新打开商品页 item=%s",
+                        add_i + 1,
+                        add_times,
+                        item_id,
+                    )
+                    try:
+                        self.browser_manager.navigate(product_url)
+                    except Exception as e:
+                        msg = "打开商品页失败: %s" % e
+                        self._fail(order, [msg], "加购")
+                        return False, self._summary(order, failure_reason=msg)
+                    time.sleep(float(inspect.get("wait_after_load_seconds") or 2))
+                    self.logger.info("playbook：商品页已打开 %s", self._page_state(driver))
+                self.logger.info(
+                    "playbook：步骤 查找加购/购买按钮 item=%s 第%s/%s 次 wait=%s %s",
+                    item_id,
+                    add_i + 1,
+                    add_times,
+                    wait_btn,
+                    self._page_state(driver),
+                )
+                if find_first(driver, btn, timeout=wait_btn, logger=self.logger, what="加购/购买按钮") is None:
+                    msg = "未找到加购/购买按钮 item=%s 第%s/%s 次" % (item_id, add_i + 1, add_times)
+                    self.logger.error("playbook：%s %s", msg, self._page_state(driver))
+                    self._fail(order, [msg], "加购")
+                    return False, self._summary(order, failure_reason=msg)
+                self._pre_click_wait("加入购物车")
+                self.logger.info(
+                    "playbook：步骤 点击加购/购买 item=%s 第%s/%s 次 %s",
+                    item_id,
+                    add_i + 1,
+                    add_times,
+                    self._page_state(driver),
+                )
+                if not click_first(driver, btn, timeout=5, logger=self.logger, what="加购/购买按钮"):
+                    msg = "点击加购/购买失败 item=%s 第%s/%s 次" % (item_id, add_i + 1, add_times)
+                    self.logger.error("playbook：%s %s", msg, self._page_state(driver))
+                    self._fail(order, [msg, self._page_state(driver)], "加购")
+                    return False, self._summary(order, failure_reason=msg)
+                time.sleep(float(add_cart.get("wait_after_click_seconds") or 2))
+                self._dismiss_modals(driver, add_cart)
+                self.logger.info("playbook：加购/购买已点击 %s", self._page_state(driver))
 
-            ok_arr, arr_msg = wait_arrived(
-                driver,
-                add_cart.get("arrived"),
-                timeout=float((add_cart.get("arrived") or {}).get("wait_seconds") or 20),
-                item_id=item_id,
-                logger=self.logger,
-                step_name="加购成功",
-            )
-            if not ok_arr:
-                self._fail(order, [arr_msg, "当前 URL: %s" % (driver.current_url or "")], "加购")
-                return False, self._summary(order, failure_reason=arr_msg)
+                ok_arr, arr_msg = wait_arrived(
+                    driver,
+                    add_cart.get("arrived"),
+                    timeout=float((add_cart.get("arrived") or {}).get("wait_seconds") or 20),
+                    item_id=item_id,
+                    logger=self.logger,
+                    step_name="加购成功",
+                )
+                if not ok_arr:
+                    self._fail(order, [arr_msg, "当前 URL: %s" % (driver.current_url or "")], "加购")
+                    return False, self._summary(order, failure_reason=arr_msg)
 
             row = {
                 "item_id": item_id,
@@ -240,6 +288,12 @@ class PlaybookOrderProcessor(LoggerMixin):
                 msgs = ["addedCartCallbackSimple 未成功（Message=%s）" % (cb_msg or "-")]
                 self._fail(order, msgs, "addedCart")
                 return False, self._summary(order, failure_reason="addedCart 失败: %s" % (cb_msg or "-"))
+
+        if use_cart:
+            shop_err = self._reject_multi_shop_cart()
+            if shop_err:
+                self._fail(order, [shop_err], "多店铺")
+                return False, self._summary(order, failure_reason=shop_err)
 
         # ③ checkCart：可走多页；金额选择器对每一页都试，后出现的覆盖先出现的
         if len(products) <= 1:
@@ -280,15 +334,49 @@ class PlaybookOrderProcessor(LoggerMixin):
             msg = "走完 checkCart 所有确认页仍缺字段 %s（选择器会对每一页都试，不必事先指定在哪一页）" % ",".join(miss)
             self._fail(order, [msg], "checkCart")
             return False, self._summary(order, failure_reason=msg)
-        if chk_bag.get("price"):
+        rows = chk_bag.get("rows") or []
+        if rows:
+            row_price = {}
+            for r in rows:
+                iid = str(r.get("item_id") or "").strip()
+                price = parse_int(r.get("price") or "")
+                if iid and price:
+                    row_price[iid] = price
+            for g in scraped:
+                price = row_price.get(str(g.get("item_id") or "").strip())
+                if price:
+                    g["price"] = price
+        elif chk_bag.get("price") and len(scraped) <= 1 and int(scraped[0].get("quantity") or 1) <= 1:
             for g in scraped:
                 g["price"] = int(chk_bag.get("price") or g.get("price") or 0)
-        rows = chk_bag.get("rows") or []
         if rows and check_cfg.get("verify_quantity", True):
             want = sum(int(p.get("quantity") or 1) for p in products)
             got = sum(parse_int(r.get("quantity") or "") or 1 for r in rows)
             if got != want:
                 msg = "购物车/结算行数量与订单不符 订单=%s 页面=%s" % (want, got)
+                self._fail(order, [msg], "checkCart")
+                return False, self._summary(order, failure_reason=msg)
+        if rows and check_cfg.get("verify_item_ids"):
+            want_ids = sorted(
+                self._extract_item_id(str(p.get("url") or "")) or str(p.get("goods_no") or "").strip()
+                for p in products
+            )
+            got_ids = sorted(str(r.get("item_id") or "").strip() for r in rows)
+            if not all(got_ids) or want_ids != got_ids:
+                msg = "购物车商品与订单不符 订单=%s 页面=%s" % (",".join(want_ids), ",".join(got_ids) or "-")
+                self._fail(order, [msg], "checkCart")
+                return False, self._summary(order, failure_reason=msg)
+        if rows and check_cfg.get("verify_quantity", True) and check_cfg.get("verify_item_ids"):
+            want_qty: Dict[str, int] = {}
+            for p in products:
+                iid = self._extract_item_id(str(p.get("url") or "")) or str(p.get("goods_no") or "").strip()
+                want_qty[iid] = want_qty.get(iid, 0) + max(1, int(p.get("quantity") or 1))
+            got_qty: Dict[str, int] = {}
+            for r in rows:
+                iid = str(r.get("item_id") or "").strip()
+                got_qty[iid] = got_qty.get(iid, 0) + (parse_int(r.get("quantity") or "") or 1)
+            if want_qty != got_qty:
+                msg = "购物车各商品数量与订单不符 订单=%s 页面=%s" % (want_qty, got_qty)
                 self._fail(order, [msg], "checkCart")
                 return False, self._summary(order, failure_reason=msg)
         shot_url = chk_bag.get("_shot_url") or self._take_shot_upload(driver, order, "checkCart 截图")
@@ -761,6 +849,14 @@ class PlaybookOrderProcessor(LoggerMixin):
             or "playbook"
         ).strip()
 
+    def _goods_no_mismatch(self, ident: Dict[str, Any], product: Dict[str, Any], item_id: str) -> str:
+        if not ident.get("match_goods_no_to_item_id"):
+            return ""
+        goods_no = str(product.get("goods_no") or product.get("no") or "").strip()
+        if goods_no and goods_no != item_id:
+            return "订单 GoodsNo 与商品链接 ID 不一致。GoodsNo=%s item=%s" % (goods_no, item_id)
+        return ""
+
     def _goods_no(self, ident: Dict[str, Any], product: Dict[str, Any], item_id: str) -> str:
         mode = str(ident.get("goods_no_source") or "item_id")
         if mode == "item_id":
@@ -789,11 +885,18 @@ class PlaybookOrderProcessor(LoggerMixin):
             self.browser_manager.navigate(url)
             time.sleep(float(login_pb.get("wait_after_open_seconds") or 2))
             cur = driver.current_url or ""
+            if logged_sel and find_first(driver, logged_sel, timeout=2, logger=self.logger) is not None:
+                self.logger.info("playbook：打开站点后已登录")
+                return
             if hints and not any(h in cur for h in hints):
                 if find_first(driver, login_pb.get("username"), timeout=2, logger=self.logger) is None:
+                    if login_pb.get("require_logged_in"):
+                        raise RuntimeError("未看到已登录标记，请先在该站点浏览器手动登录")
                     self.logger.info("playbook：未出现登录表单，假定会话仍有效")
                     return
         if not email or not password:
+            if login_pb.get("require_logged_in"):
+                raise RuntimeError("未登录，请先在该站点浏览器手动登录")
             self.logger.warning("playbook：config.yaml 未填 login.email/password，请手动登录")
             return
         if login_pb.get("username") and not fill_first(
@@ -835,6 +938,39 @@ class PlaybookOrderProcessor(LoggerMixin):
             if not click_first(driver, remove, timeout=2, logger=self.logger):
                 break
             time.sleep(float(cart.get("wait_after_clear_seconds") or 1.0))
+            driver = self.browser_manager.get_driver()
+        if url:
+            self.browser_manager.navigate(url)
+            time.sleep(float(cart.get("wait_after_load_seconds") or 2))
+            driver = self.browser_manager.get_driver()
+        if empty_texts and page_has_any_text(driver, empty_texts):
+            return
+        raise RuntimeError("清空购物车后仍有商品")
+
+    def _clear_cart_quietly(self, order: Dict[str, Any]) -> None:
+        try:
+            self._maybe_clear_cart()
+            self.logger.info("playbook：订单结束已清空购物车 order=%s", order.get("order_id", "未知"))
+        except Exception as e:
+            self.logger.warning("playbook：订单结束清空购物车失败 order=%s err=%s", order.get("order_id", "未知"), e)
+
+    def _reject_multi_shop_cart(self) -> str:
+        cart = self._stage("cart")
+        cfg = cart.get("multi_shop") if isinstance(cart.get("multi_shop"), dict) else {}
+        if not cfg.get("enabled"):
+            return ""
+        url = str(cart.get("url") or "").strip()
+        if url:
+            self.browser_manager.navigate(url)
+            time.sleep(float(cart.get("wait_after_load_seconds") or 2))
+        driver = self.browser_manager.get_driver()
+        loc = cfg.get("shop_cart") or cart.get("checkout_button")
+        shops = find_all(driver, loc, timeout=4, logger=self.logger) if loc else []
+        limit = int(cfg.get("max_shops") or 1)
+        if len(shops) > limit:
+            return "购物车出现多个店铺，整单跳过 店铺数=%s" % len(shops)
+        self.logger.info("playbook：购物车店铺数=%s", len(shops))
+        return ""
 
     def _check_spec(self, driver, product: Dict[str, Any], spec_cfg: Dict[str, Any]) -> Tuple[bool, str]:
         want = str(product.get("variant_id") or product.get("spec") or product.get("sku") or "").strip()
