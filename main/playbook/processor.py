@@ -185,14 +185,10 @@ class PlaybookOrderProcessor(LoggerMixin):
                 self._fail(order, [sold], "价格库存")
                 return False, self._summary(order, failure_reason=sold)
 
-            try:
-                self.browser_manager.navigate(product_url)
-            except Exception as e:
-                msg = "打开商品页失败: %s" % e
-                self._fail(order, [msg], "价格库存")
-                return False, self._summary(order, failure_reason=msg)
-            time.sleep(float(inspect.get("wait_after_load_seconds") or 2))
-            self.logger.info("playbook：商品页已打开 %s", self._page_state(driver))
+            open_err = self._open_product_page(driver, product_url, item_id, inspect)
+            if open_err:
+                self._fail(order, [open_err], "价格库存")
+                return False, self._summary(order, failure_reason=open_err)
 
             info, err = self._inspect_price_stock(driver, inspect, product, item_id, product_url)
             if err:
@@ -225,14 +221,10 @@ class PlaybookOrderProcessor(LoggerMixin):
                         add_times,
                         item_id,
                     )
-                    try:
-                        self.browser_manager.navigate(product_url)
-                    except Exception as e:
-                        msg = "打开商品页失败: %s" % e
-                        self._fail(order, [msg], "加购")
-                        return False, self._summary(order, failure_reason=msg)
-                    time.sleep(float(inspect.get("wait_after_load_seconds") or 2))
-                    self.logger.info("playbook：商品页已打开 %s", self._page_state(driver))
+                    open_err = self._open_product_page(driver, product_url, item_id, inspect)
+                    if open_err:
+                        self._fail(order, [open_err], "加购")
+                        return False, self._summary(order, failure_reason=open_err)
                 self.logger.info(
                     "playbook：步骤 查找加购/购买按钮 item=%s 第%s/%s 次 wait=%s %s",
                     item_id,
@@ -587,6 +579,83 @@ class PlaybookOrderProcessor(LoggerMixin):
             add_no_response="ok",
         )
 
+    def _current_url(self, driver) -> str:
+        try:
+            return (driver.current_url or "").strip()
+        except Exception:
+            return ""
+
+    def _goto(
+        self,
+        driver,
+        url: str,
+        *,
+        expect: str = "",
+        attempts: int = 3,
+        wait_s: float = 600,
+    ) -> str:
+        """用地址跳转打开页面，等到 URL 命中后再继续。最多重试 3 次。"""
+        target = str(url or "").strip()
+        if not target:
+            return "打开页面失败: URL 为空"
+        want = str(expect or "").strip()
+        last = ""
+        tries = max(1, min(3, int(attempts or 3)))
+        limit = max(1.0, float(wait_s or 600))
+        for attempt in range(1, tries + 1):
+            accept_browser_alert(driver, self.logger)
+            last = self._current_url(driver)
+            if want and want in last:
+                return ""
+            self.logger.info(
+                "playbook：打开页面 attempt=%s/%s url=%s 当前=%s",
+                attempt,
+                tries,
+                target,
+                last or "-",
+            )
+            try:
+                driver.execute_script("window.location.assign(arguments[0]);", target)
+            except Exception as e:
+                self.logger.warning("playbook：地址跳转失败，改用浏览器打开: %s", e)
+                try:
+                    self.browser_manager.navigate(target)
+                except Exception as e2:
+                    self.logger.warning("playbook：浏览器打开失败: %s", e2)
+            deadline = time.time() + limit
+            while time.time() < deadline:
+                last = self._current_url(driver)
+                if want:
+                    if want in last:
+                        self.logger.info("playbook：页面已打开 %s", self._page_state(driver))
+                        return ""
+                elif last and last not in ("about:blank", "data:,"):
+                    if target.split("#")[0].rstrip("/") in last.rstrip("/") or last.rstrip("/") in target:
+                        self.logger.info("playbook：页面已打开 %s", self._page_state(driver))
+                        return ""
+                time.sleep(0.4)
+            self.logger.warning(
+                "playbook：打开页面未到达 attempt=%s/%s 当前=%s 目标=%s",
+                attempt,
+                tries,
+                last or "-",
+                target,
+            )
+        return "打开页面后仍未到达 当前=%s 目标=%s" % (last or "-", target)
+
+    def _open_product_page(self, driver, product_url: str, item_id: str, inspect: Dict[str, Any]) -> str:
+        arrived = inspect.get("arrived") if isinstance(inspect.get("arrived"), dict) else {}
+        wait_s = float(arrived.get("wait_seconds") or 600)
+        expect = "/products/detail/%s" % item_id if item_id else "/products/detail/"
+        err = self._goto(driver, product_url, expect=expect, attempts=3, wait_s=wait_s)
+        if err:
+            return err
+        time.sleep(float(inspect.get("wait_after_load_seconds") or 2))
+        last_url = self._current_url(driver)
+        if item_id and item_id in last_url and "/products/detail/" in last_url:
+            return ""
+        return "打开商品页后仍停在其他页面 当前=%s 目标=%s" % (last_url or "-", product_url)
+
     def _inspect_price_stock(
         self, driver, inspect: Dict[str, Any], product: Dict[str, Any], item_id: str, product_url: str
     ) -> Tuple[Dict[str, Any], str]:
@@ -631,16 +700,22 @@ class PlaybookOrderProcessor(LoggerMixin):
         if from_page == "cart":
             url = str(check_cfg.get("cart_url") or self._stage("cart").get("url") or "").strip()
             if url:
-                self.browser_manager.navigate(url)
+                err = self._goto(driver, url, expect="/cart", attempts=3, wait_s=600)
+                if err:
+                    return err
             return ""
         if from_page == "checkout":
             cart_url = str(check_cfg.get("cart_url") or self._stage("cart").get("url") or "").strip()
             checkout_url = str(check_cfg.get("checkout_url") or "").strip()
             if checkout_url:
-                self.browser_manager.navigate(checkout_url)
+                err = self._goto(driver, checkout_url, expect="/shopping", attempts=3, wait_s=600)
+                if err:
+                    return err
                 return ""
             if cart_url:
-                self.browser_manager.navigate(cart_url)
+                err = self._goto(driver, cart_url, expect="/cart", attempts=3, wait_s=600)
+                if err:
+                    return err
                 time.sleep(float(check_cfg.get("wait_after_load_seconds") or 1.5))
             go = check_cfg.get("go_checkout_button") or self._stage("cart").get("checkout_button")
             if go:
@@ -1107,7 +1182,7 @@ class PlaybookOrderProcessor(LoggerMixin):
         if logged_hints and any(h in cur for h in logged_hints):
             return
         if url:
-            self.browser_manager.navigate(url)
+            self._goto(driver, url, expect="", attempts=3, wait_s=600)
             time.sleep(float(login_pb.get("wait_after_open_seconds") or 2))
             cur = driver.current_url or ""
             if logged_sel and find_first(driver, logged_sel, timeout=2, logger=self.logger) is not None:
@@ -1145,7 +1220,9 @@ class PlaybookOrderProcessor(LoggerMixin):
             return
         url = str(cart.get("url") or "").strip()
         if url:
-            self.browser_manager.navigate(url)
+            err = self._goto(self.browser_manager.get_driver(), url, expect="/cart", attempts=3, wait_s=600)
+            if err:
+                raise RuntimeError(err)
             time.sleep(float(cart.get("wait_after_load_seconds") or 2))
         driver = self.browser_manager.get_driver()
         empty_texts = [str(x) for x in (cart.get("empty_texts") or []) if x]
@@ -1189,7 +1266,9 @@ class PlaybookOrderProcessor(LoggerMixin):
         if accept_confirm:
             accept_browser_alert(driver, self.logger)
         if url:
-            self.browser_manager.navigate(url)
+            err = self._goto(driver, url, expect="/cart", attempts=3, wait_s=600)
+            if err:
+                raise RuntimeError(err)
             time.sleep(float(cart.get("wait_after_load_seconds") or 2))
             driver = self.browser_manager.get_driver()
         if empty_texts and page_has_any_text(driver, empty_texts):
@@ -1210,7 +1289,9 @@ class PlaybookOrderProcessor(LoggerMixin):
             return ""
         url = str(cart.get("url") or "").strip()
         if url:
-            self.browser_manager.navigate(url)
+            err = self._goto(self.browser_manager.get_driver(), url, expect="/cart", attempts=3, wait_s=600)
+            if err:
+                return err
             time.sleep(float(cart.get("wait_after_load_seconds") or 2))
         driver = self.browser_manager.get_driver()
         loc = cfg.get("shop_cart") or cart.get("checkout_button")

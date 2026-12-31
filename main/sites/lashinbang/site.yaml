@@ -4,6 +4,8 @@ enabled: true
 display_name: 罗针盘
 manual_login_url: https://shop.lashinbang.com/
 flow: cart
+browser:
+  page_load_timeout: 600
 
 identity:
   pc_mark: lashinbang
@@ -78,7 +80,7 @@ inspect:
         value: '#item_data .item_price .price.red'
       regex: '([0-9,]+)\s*円'
   arrived:
-    wait_seconds: 15
+    wait_seconds: 600
     url_contains:
     - /products/detail/{item_id}
 
@@ -90,11 +92,11 @@ add_cart:
     fallback:
     - by: css
       value: a#add-cart
-  button_wait_seconds: 20
+  button_wait_seconds: 600
   wait_after_click_seconds: 2
   repeat_open_by_quantity: true
   arrived:
-    wait_seconds: 20
+    wait_seconds: 600
     url_contains:
     - /cart
 
@@ -159,7 +161,7 @@ check_cart:
   - id: cart
     title: 购物车核对
     arrived:
-      wait_seconds: 20
+      wait_seconds: 600
       url_contains:
       - /cart
     next_button:
@@ -174,7 +176,7 @@ check_cart:
   - id: confirm
     title: 订单确认
     arrived:
-      wait_seconds: 20
+      wait_seconds: 600
       url_contains:
       - /shopping
       texts:
@@ -186,7 +188,7 @@ confirm_pay:
   - id: confirm
     title: 订单确认
     arrived:
-      wait_seconds: 20
+      wait_seconds: 600
       url_contains:
       - /shopping
       texts:
@@ -199,7 +201,7 @@ confirm_pay:
   - id: gmo_payment
     title: 信用卡支付
     arrived:
-      wait_seconds: 25
+      wait_seconds: 600
       url_contains:
       - /shopping/gmo_payment
       texts:
@@ -211,7 +213,7 @@ confirm_pay:
     wait_after_click_seconds: 8
     is_purchase: true
   success_arrived:
-    wait_seconds: 90
+    wait_seconds: 600
 
 complete:
   allow_item_id_fallback: false

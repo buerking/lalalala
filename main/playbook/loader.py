@@ -220,6 +220,15 @@ def apply_playbook_to_merged(merged: Dict[str, Any], site_id: str) -> Dict[str, 
         site_meta["manual_login_url"] = login_url
         merged["_site"] = site_meta
 
+    pb_browser = pb.get("browser") if isinstance(pb.get("browser"), dict) else {}
+    if pb_browser.get("page_load_timeout") not in (None, ""):
+        try:
+            browser = dict(merged.get("browser") or {})
+            browser["page_load_timeout"] = float(pb_browser.get("page_load_timeout"))
+            merged["browser"] = browser
+        except (TypeError, ValueError):
+            pass
+
     browser = dict(merged.get("browser") or {})
     if not str(browser.get("user_data_dir") or "").strip():
         browser["user_data_dir"] = "data/chrome_user_data_%s" % site_id
