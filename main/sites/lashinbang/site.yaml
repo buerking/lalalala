@@ -212,11 +212,25 @@ confirm_pay:
         value: '#btnNext2'
     wait_after_click_seconds: 8
     is_purchase: true
+  fail_urls:
+  - /shopping/shopping_error
+  fail_texts:
+  - 購入エラー
   success_arrived:
     wait_seconds: 600
+    url_contains:
+    - /shopping/complete
+    texts:
+    - ご注文番号
 
 complete:
   allow_item_id_fallback: false
+  extract:
+    purchase_no:
+      primary:
+      - by: css
+        value: body
+      regex: 'ご注文番号[：:]\s*([0-9]+)'
 
 threeds:
   poll_seconds: 10

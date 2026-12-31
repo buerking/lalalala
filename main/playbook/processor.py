@@ -61,6 +61,16 @@ class PlaybookOrderProcessor(LoggerMixin):
         self.config = config
         self.browser_manager = browser_manager
         self.pb: Dict[str, Any] = config.get("_playbook") if isinstance(config.get("_playbook"), dict) else {}
+        site_id = str(((config.get("_site") or {}) if isinstance(config.get("_site"), dict) else {}).get("id") or "").strip()
+        if site_id:
+            try:
+                from playbook.loader import load_site_yaml
+
+                pb, err = load_site_yaml(site_id)
+                if not err and isinstance(pb, dict) and pb:
+                    self.pb = pb
+            except Exception:
+                pass
         self.ticket_creator = TicketCreator(config)
         self.feishu_notifier = FeishuNotifier(config)
         self._attach_site_log()
@@ -915,6 +925,19 @@ class PlaybookOrderProcessor(LoggerMixin):
         texts = self._threeds_texts()
         return bool(texts) and page_has_any_text(driver, texts)
 
+    def _purchase_fail_now(self, driver) -> str:
+        cfg = self._stage("confirm_pay")
+        urls = [str(x).strip() for x in (cfg.get("fail_urls") or []) if str(x).strip()]
+        texts = [str(x).strip() for x in (cfg.get("fail_texts") or []) if str(x).strip()]
+        cur = self._current_url(driver)
+        if urls and any(x in cur for x in urls):
+            self.logger.error("playbook：确认支付进入失败页 %s", self._page_state(driver))
+            return "确认支付进入失败页 %s" % self._page_state(driver)
+        if texts and page_has_any_text(driver, texts):
+            self.logger.error("playbook：确认支付出现失败文案 %s", self._page_state(driver))
+            return "确认支付出现失败文案 %s" % self._page_state(driver)
+        return ""
+
     def _success_arrived_now(self, driver, arrived: Any, item_id: str) -> bool:
         if not has_configured_arrived(arrived):
             return False
@@ -1009,6 +1032,9 @@ class PlaybookOrderProcessor(LoggerMixin):
             if configured and self._success_arrived_now(driver, arrived, item_id):
                 self.logger.info("playbook：已到达成功页 %s", self._page_state(driver))
                 return ""
+            fail_msg = self._purchase_fail_now(driver)
+            if fail_msg:
+                return fail_msg
             if self._is_threeds_page(driver):
                 if not waiting_3ds:
                     waiting_3ds = True
@@ -1035,6 +1061,9 @@ class PlaybookOrderProcessor(LoggerMixin):
                 if configured and self._success_arrived_now(driver, arrived, item_id):
                     self.logger.info("playbook：已到达成功页 %s", self._page_state(driver))
                     return ""
+                fail_msg = self._purchase_fail_now(driver)
+                if fail_msg:
+                    return fail_msg
                 if not configured:
                     return "未配置「%s成功页」到达校验，3DS 结束后仍无法确认成功 %s" % (
                         stage_name,
